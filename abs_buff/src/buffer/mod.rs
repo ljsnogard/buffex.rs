@@ -8,7 +8,7 @@ pub use as_buff_::{AsBuff, AsBuffMut};
 pub use buff_::TrMaybeUninit;
 pub use state_::{TrConsumerState, TrProducerState};
 pub use segm_::{
-    SegmMut, SegmReclaim, SegmRef,
+    NoopReclaim, SegmMut, SegmReclaim, SegmRef,
     SegmRefOutputAsync, SegmMutInputAsync,
     TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView, TrReclaim,
 };

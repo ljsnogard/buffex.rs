@@ -61,19 +61,6 @@ where
     }
 }
 
-/// 一个不执行任何回收动作的占位 reclaimer。
-///
-/// 适用于在借出段时就已经推进了读游标的稳定读端；段的 `Drop` 仍会按约定
-/// 调用 [`TrReclaim::reclaim`]，但不需要额外记账。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopReclaim;
-
-impl TrReclaim for NoopReclaim {
-    fn reclaim(&mut self, _amount: usize) -> usize {
-        0
-    }
-}
-
 /// A buffer that its data is organized with one or more slices
 pub trait TrBuffSegmRef<'a, T>
 where
@@ -353,27 +340,6 @@ where
     #[inline]
     pub const fn least_count(&self) -> usize {
         self.buffer_.len() - self.offset_
-    }
-
-    /// 把剩余项标记为已消费，并返回与段数据同寿的借用切片。
-    ///
-    /// 返回的切片寿命是段的 `'a`（即底层缓冲的借用寿命），而不是 `&self`
-    /// 的短借用；段在返回后立即 drop，`Drop` 会按「全部剩余项已消费」记账。
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use abs_buff::buffer::{NoopReclaim, SegmRef};
-    ///
-    /// let data = b"hello";
-    /// let segm = SegmRef::new(data, NoopReclaim);
-    /// let borrowed = segm.into_borrowed_slice();
-    /// assert_eq!(borrowed, b"hello");
-    /// ```
-    pub fn into_borrowed_slice(mut self) -> &'a [T] {
-        let slice = &self.buffer_[self.offset_..];
-        self.offset_ = self.buffer_.len();
-        slice
     }
 
     pub const fn iter_slices(&self) -> Option<&[T]> {

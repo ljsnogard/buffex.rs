@@ -14,10 +14,9 @@ use abs_cancel::{TrCancellationToken, TrMayCancel};
 use anylr::SomeOf;
 
 use crate::{
-    Demand, TrBuffFlush, TrBuffRead, TrBuffReadBorrowed, TrBuffTryFlush, TrBuffTryRead,
-    TrBuffTryReadBorrowed, TrBuffTryWrite, TrBuffWrite,
+    Demand, TrBuffFlush, TrBuffRead, TrBuffTryFlush, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
     buffer::{
-        NoopReclaim, SegmMut, SegmReclaim, SegmRef,
+        SegmMut, SegmReclaim, SegmRef,
         TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView,
         TrConsumerState, TrProducerState,
     },
@@ -509,52 +508,6 @@ impl<T> TrBuffRead<T> for &[T] {
     }
 }
 
-unsafe impl<'de> TrBuffTryReadBorrowed<'de> for &'de [u8] {
-    type Reclaimer = NoopReclaim;
-
-    fn try_read_borrowed(
-        &mut self,
-        demand: &Demand<usize>,
-    ) -> Option<SegmRef<'de, u8, Self::Reclaimer>> {
-        if demand.is_empty() {
-            return Option::None;
-        }
-        let available = self.len();
-        let min_len = demand.min().unwrap_or(0);
-        let max_len = demand.max().unwrap_or(available).min(available);
-        if max_len < min_len {
-            return Option::None;
-        }
-        let data = *self;
-        let (head, tail) = data.split_at(max_len);
-        *self = tail;
-        Option::Some(SegmRef::new(head, NoopReclaim))
-    }
-}
-
-unsafe impl<'de> TrBuffReadBorrowed<'de> for &'de [u8] {
-    type ReadBorrowedAsync<'f>
-        = ReadySegm<Option<SegmRef<'de, u8, Self::Reclaimer>>, Self::Err>
-    where
-        Self: 'f,
-        'de: 'f,
-        Self::Reclaimer: 'f,
-        Self::Err: 'f;
-
-    fn read_borrowed<'f>(
-        &'f mut self,
-        demand: &'f Demand<usize>,
-    ) -> Self::ReadBorrowedAsync<'f>
-    where
-        'de: 'f,
-        Self::Reclaimer: 'f,
-        Self::Err: 'f,
-    {
-        let segm = self.try_read_borrowed(demand);
-        ReadySegm::new(SomeOf::new_left(segm))
-    }
-}
-
 // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
@@ -698,23 +651,6 @@ impl<T> TrBuffFlush<T> for &mut [T] {
 #[cfg(test)]
 mod tests_ {
     use super::*;
-    use crate::{OwnedRead, TrBuffReadBorrowed, TrBuffTryReadBorrowed};
-    use core::{
-        future::Future,
-        task::{Context, Poll, Waker},
-    };
-
-    /// 立即完成的测试执行器。
-    fn block_on_<F: Future>(future: F) -> F::Output {
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut future = core::pin::pin!(future);
-        loop {
-            match future.as_mut().poll(&mut cx) {
-                Poll::Ready(output) => return output,
-                Poll::Pending => std::thread::yield_now(),
-            }
-        }
-    }
 
     /// 验证 `&[T]` 作为读源时，段被回收后会像 `std::io::Read for &[u8]` 一样
     /// 推进调用方持有的切片引用。
@@ -740,91 +676,6 @@ mod tests_ {
 
         assert_eq!(data, b"llo");
         assert!(!data.consumer_state().is_none_or(|(c, b)| c == 0 && b));
-    }
-
-    /// 验证稳定切片读端能借出与 `'de` 同寿的连续切片并推进游标。
-    /// Verify that a stable slice reader lends a `'de`-lifetime contiguous
-    /// slice and advances its cursor.
-    ///
-    /// - 测试目标 / Goal：`&[u8]` 的 `try_read_borrowed` 返回值可直接越过
-    ///   `&mut self` 的借用寿命使用。
-    /// - 手段 / Method：以 `b"hello"` 为源，先请求 3 字节，再请求剩余全部。
-    /// - 判断 / Assert：两次切片分别为 `b"hel"` 与 `b"lo"`，源最终为空。
-    #[test]
-    fn borrowed_slice_lends_stable_subslice_() {
-        let data = b"hello";
-        let mut src: &[u8] = data;
-
-        let first = src
-            .try_read_borrowed(&Demand::exactly(3))
-            .expect("3 字节应当可借出");
-        assert_eq!(first.into_borrowed_slice(), b"hel");
-
-        let rest = src
-            .try_read_borrowed(&Demand::no_more_than(8))
-            .expect("剩余字节应当可借出");
-        assert_eq!(rest.into_borrowed_slice(), b"lo");
-        assert!(src.is_empty());
-    }
-
-    /// 验证异步 `read_borrowed` 在数据就绪时立即借出段。
-    /// Verify that async `read_borrowed` lends a segment when data is ready.
-    ///
-    /// - 测试目标 / Goal：异步入口与同步入口返回相同的借用段语义。
-    /// - 手段 / Method：对 `&[u8]` 调用 `read_borrowed(&exactly(3))` 并取左侧。
-    /// - 判断 / Assert：段内容为 `b"hel"`，源推进为 `b"lo"`。
-    #[test]
-    fn read_borrowed_ready_() {
-        let mut src: &[u8] = b"hello";
-        let some = block_on_(src.read_borrowed(&Demand::exactly(3)));
-        let segm = some.pick_left().expect("read_borrowed should succeed");
-        let segm = segm.expect("stable slice should lend");
-        assert_eq!(segm.into_borrowed_slice(), b"hel");
-        assert_eq!(src, b"lo");
-    }
-
-    /// 验证 `OwnedRead` 的异步入口显式返回「不支持借用」。
-    /// Verify that `OwnedRead` explicitly reports unsupported borrowing from
-    /// the async entry.
-    ///
-    /// - 测试目标 / Goal：owned 回退在异步入口也有明确信号。
-    /// - 手段 / Method：对 `OwnedRead<&[u8]>` 调用 `read_borrowed`。
-    /// - 判断 / Assert：左侧为 `Some(None)`。
-    #[test]
-    fn owned_read_borrowed_returns_none_() {
-        let src: &[u8] = b"hello";
-        let mut owned = OwnedRead::new(src);
-        let some = block_on_(owned.read_borrowed(&Demand::exactly(3)));
-        assert!(matches!(some.pick_left(), Some(None)));
-    }
-
-    /// 验证 `OwnedRead` 会显式关闭零拷贝借用，同时保留普通读能力。
-    /// Verify that `OwnedRead` disables zero-copy borrowing while preserving
-    /// ordinary reads.
-    ///
-    /// - 测试目标 / Goal：可复用读端可用 `OwnedRead` 明确选择 owned 回退。
-    /// - 手段 / Method：把 `&[u8]` 包进 `OwnedRead`，分别调用
-    ///   `try_read_borrowed` 与 `try_read`。
-    /// - 判断 / Assert：前者返回 `None`，后者仍能借出段。
-    #[test]
-    fn owned_read_disables_borrowed_() {
-        let data = b"hello";
-        let src: &[u8] = data;
-        let mut owned = OwnedRead::new(src);
-
-        assert!(
-            owned
-                .try_read_borrowed(&Demand::exactly(5))
-                .is_none(),
-            "OwnedRead 必须关闭零拷贝借用"
-        );
-        assert!(
-            owned
-                .try_read(&Demand::exactly(5))
-                .pick_left()
-                .is_some(),
-            "OwnedRead 仍应保留普通读能力"
-        );
     }
 
     /// 验证 `&mut [T]` 作为读源时，段被回收后同样推进调用方的可变切片引用。

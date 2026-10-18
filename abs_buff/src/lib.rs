@@ -24,12 +24,9 @@ mod reader_;
 mod slice_impl_;
 mod writer_;
 
-pub use buffer::{NoopReclaim, SegmRef};
 pub use demand_::{Demand, DiffT};
 pub use peeker_::{TrBuffPeek, TrBuffTryPeek};
-pub use reader_::{
-    OwnedRead, TrBuffRead, TrBuffReadBorrowed, TrBuffTryRead, TrBuffTryReadBorrowed,
-};
+pub use reader_::{TrBuffRead, TrBuffTryRead};
 /// 立即就绪的 `Future`，产出 `SomeOf<S, E>`；实现 `TrInput` / `TrOutput` 时
 /// 可直接用它作为 `ReadAsync<'f>` / `WriteAsync<'f>` 的具体类型。
 pub use slice_impl_::ReadySegm;

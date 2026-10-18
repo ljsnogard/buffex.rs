@@ -206,10 +206,13 @@ where
     /// 记录「设备结束 / 出错」：`Closing` 标签只是设备正常结束（置 EOF 标志），
     /// 其余标签才算设备错误（记入错误槽，供 `take_error` 取回）。
     fn record_end_(&mut self, err: TaggedError<io::Error, ReadErrTag>) {
-        let eof = err.tag() == ReadErrTag::Closing;
-        self.core_.eof_ = eof;
-        if !eof {
-            self.core_.err_ = Some(take_io_err_(err));
+        match err.tag() {
+            // 正常 EOF：只置结束标志，不记设备错误。
+            ReadErrTag::Closing => self.core_.eof_ = true,
+            // 取消是调用方令牌触发的协作式终止，不是粘性设备错误；留给
+            // `read_async` 循环用 `cancel.is_cancelled()` 返回 `Cancelled`。
+            ReadErrTag::Cancelled => {}
+            _ => self.core_.err_ = Some(take_io_err_(err)),
         }
     }
 

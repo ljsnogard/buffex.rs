@@ -120,7 +120,7 @@ use abs_buff::{
     x_deps::{abs_cancel, anylr},
 };
 use abs_buff_tokio_adapt::{WriteAsOutput, x_deps::tokio};
-use abs_cancel::{TrCancellationToken, TrMayCancel};
+use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
 use anylr::{SomeOf, some_of::SomeLR};
 use buffex::{
     ring::{ProducerError, Ring, RingReader, RingSegmMut, RingWriter},
@@ -407,7 +407,7 @@ where
     ) -> SomeOf<RingSegmMut<'f, RingBufOf<C>, u8>, ProducerError<usize>> {
         if matches!(&self.drive_, Drive_::Manual { .. }) {
             // 同步冲一轮：把环里已提交的数据交给设备（try-once，设备收不下就算了）。
-            let _ = poll_once_(self.pump_());
+            let _ = poll_once_(self.pump_(NonCancellableToken::new()));
             if self.err_.is_some() {
                 return SomeOf::new_right(ProducerError::Closing);
             }
@@ -461,7 +461,10 @@ where
     /// 数据一个不少，设备错误又没被记下，表现为进程 100% CPU 空转且真实错误（例如
     /// 对端退出后的 `EPIPE`）被吞掉。因此这里：**任何**带错误的结果都先记进 `err_`
     /// （`Both(n, err)` 也记），返回值只看搬出的字节数。
-    async fn pump_(&mut self) -> bool {
+    async fn pump_<K>(&mut self, cancel: K) -> bool
+    where
+        K: TrCancellationToken,
+    {
         if self.err_.is_some() {
             return false;
         }
@@ -480,6 +483,7 @@ where
             let mut dev = ZeroWriteAsErr(&mut *dev_);
             let mut output = WriteAsOutput::new(&mut dev);
             segm.move_items_into_output_async(&mut output, &demand)
+                .may_cancel_with(cancel.child_token())
                 .await
         };
         // 段在这里 drop：按已写出量 `advance_read`，释放环空间并唤醒等待的写端。
@@ -488,6 +492,10 @@ where
             // 正常交付。`ZeroWriteAsErr` 已把「0 字节且无错误」拦成错误，因此这里
             // `n` 正常都大于 0；真出现 0 也如实报「没有进展」。
             SomeLR::Left(n) => n > 0,
+            // 取消由调用方令牌表达，不是粘性设备错误；交给外层循环返回
+            // `ProducerError::Cancelled`。
+            SomeLR::Right(err) if err.tag() == WriteErrTag::Cancelled => false,
+            SomeLR::Both(n, err) if err.tag() == WriteErrTag::Cancelled => n > 0,
             // 一个字节都没写出、只有错误：记错误并收工。
             SomeLR::Right(err) => {
                 self.err_ = Option::Some(take_io_err_(err));
@@ -747,7 +755,7 @@ where
     /// 它不阻塞、不空转，因此适合放在「每次循环末尾顺手冲一下」的位置。
     fn try_flush(&mut self) -> Result<(), Self::Err> {
         if matches!(&self.drive_, Drive_::Manual { .. }) {
-            let _ = poll_once_(self.pump_());
+            let _ = poll_once_(self.pump_(NonCancellableToken::new()));
         }
         if self.err_.is_some() {
             return Result::Err(ProducerError::Closing);
@@ -841,8 +849,14 @@ where
             .await;
     }
     loop {
+        if cancel.is_cancelled() {
+            return SomeOf::new_right(ProducerError::Cancelled);
+        }
         // 借段前先冲一轮：调用方持续借段时，设备才不会缺数据。
-        me.pump_().await;
+        me.pump_(cancel.child_token()).await;
+        if cancel.is_cancelled() {
+            return SomeOf::new_right(ProducerError::Cancelled);
+        }
         if me.err_.is_some() {
             return SomeOf::new_right(ProducerError::Closing);
         }
@@ -895,7 +909,7 @@ where
         // 反复推：`pump_` 每轮把一个读段交给设备（段按已写出量提交）。
         // 同时记下「本轮是否真的送出了字节」，供下面的零进展兜底判断使用。
         let mut progressed = false;
-        while buf_write.pump_().await {
+        while buf_write.pump_(cancel.child_token()).await {
             progressed = true;
         }
         if buf_write.err_.is_some() {
@@ -1007,7 +1021,7 @@ where
     // 环里可能还有数据，且设备可能背压：必须循环到环取空再 shutdown。
     loop {
         let mut progressed = false;
-        while buf_write.pump_().await {
+        while buf_write.pump_(NonCancellableToken::new()).await {
             progressed = true;
         }
         if buf_write.err_.is_some() {

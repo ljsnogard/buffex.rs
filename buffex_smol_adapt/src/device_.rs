@@ -48,6 +48,7 @@ use abs_buff::{
     io::{TrInput, TrOutput},
     x_deps::{abs_cancel, anylr::SomeOf},
 };
+use abs_cancel::{TrCancellationToken, ok_or::XtOkOr};
 use buffex::x_deps::abs_buff;
 use futures_lite::io::{AsyncRead, AsyncWrite};
 
@@ -110,11 +111,11 @@ where
 async fn smol_input_read_impl_async_<'f, R, C>(
     input: &'f mut R,
     target: &'f mut [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<io::Error, ReadErrTag>>
 where
     R: AsyncRead + Unpin,
-    C: abs_cancel::TrCancellationToken,
+    C: TrCancellationToken,
 {
     if target.is_empty() {
         // 空目标：没有可写窗口，也没读任何字节。这是「没有请求」而不是「读到 0」，
@@ -126,14 +127,24 @@ where
     // ② 设备报 `Ok(n)` 时前 n 个字节必定已初始化，我们只把「前 n 个」计入已搬量；
     // ③ `window` 的借用在本函数内结束，不会外泄到段以外。
     let window = unsafe { assume_init_bytes_mut_(target) };
-    match poll_read_(input, window).await {
+    // 设备读与取消信号竞速；被取消时尚未读入任何字节，丢弃 future 不丢数据。
+    let got = poll_read_(input, window)
+        .ok_or(token.cancellation())
+        .await;
+    match got {
         // 读到 0 = EOF：`abs_buff` 要求以（终止性标签的）错误表达，否则段级搬移会 panic。
-        Result::Ok(0) => SomeOf::new_right(TaggedError::new(
+        Result::Ok(Result::Ok(0)) => SomeOf::new_right(TaggedError::new(
             io::Error::from(io::ErrorKind::UnexpectedEof),
             ReadErrTag::Closing,
         )),
-        Result::Ok(n) => SomeOf::new_left(n),
-        Result::Err(err) => SomeOf::new_right(TaggedError::new(err, ReadErrTag::Propagated)),
+        Result::Ok(Result::Ok(n)) => SomeOf::new_left(n),
+        Result::Ok(Result::Err(err)) => {
+            SomeOf::new_right(TaggedError::new(err, ReadErrTag::Propagated))
+        }
+        Result::Err(_) => SomeOf::new_right(TaggedError::new(
+            io::Error::new(io::ErrorKind::Interrupted, "read cancelled by token"),
+            ReadErrTag::Cancelled,
+        )),
     }
 }
 
@@ -197,26 +208,36 @@ where
 async fn smol_output_write_impl_async_<'f, W, C>(
     output: &'f mut W,
     source: &'f [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<io::Error, WriteErrTag>>
 where
     W: AsyncWrite + Unpin,
-    C: abs_cancel::TrCancellationToken,
+    C: TrCancellationToken,
 {
     if source.is_empty() {
         return SomeOf::new_left(0usize);
     }
-    match poll_write_(output, as_init_bytes_(source)).await {
+    // 与读方向对称：先 poll 设备写，已接收的字节优先如实回报。
+    let got = poll_write_(output, as_init_bytes_(source))
+        .ok_or(token.cancellation())
+        .await;
+    match got {
         // 非空缓冲上的 0 字节是设备违约：若如实返回 `Left(0)`，上游的输出搬移会空转。
-        Result::Ok(0) => SomeOf::new_right(TaggedError::new(
+        Result::Ok(Result::Ok(0)) => SomeOf::new_right(TaggedError::new(
             io::Error::new(
                 io::ErrorKind::WriteZero,
                 "设备在非空缓冲上写入 0 字节（上游会因此空转）",
             ),
             WriteErrTag::Propagated,
         )),
-        Result::Ok(n) => SomeOf::new_left(n),
-        Result::Err(err) => SomeOf::new_right(TaggedError::new(err, WriteErrTag::Propagated)),
+        Result::Ok(Result::Ok(n)) => SomeOf::new_left(n),
+        Result::Ok(Result::Err(err)) => {
+            SomeOf::new_right(TaggedError::new(err, WriteErrTag::Propagated))
+        }
+        Result::Err(_) => SomeOf::new_right(TaggedError::new(
+            io::Error::new(io::ErrorKind::Interrupted, "write cancelled by token"),
+            WriteErrTag::Cancelled,
+        )),
     }
 }
 
@@ -375,5 +396,78 @@ mod tests_ {
         ) -> core::task::Poll<io::Result<()>> {
             core::task::Poll::Ready(Result::Ok(()))
         }
+    }
+
+    /// 永不就绪的设备：读、写都返回 `Pending`，用于验证取消信号竞速。
+    struct PendingDev_;
+
+    impl AsyncRead for PendingDev_ {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+            _buf: &mut [u8],
+        ) -> core::task::Poll<io::Result<usize>> {
+            core::task::Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for PendingDev_ {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+            _buf: &[u8],
+        ) -> core::task::Poll<io::Result<usize>> {
+            core::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<io::Result<()>> {
+            core::task::Poll::Ready(Result::Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<io::Result<()>> {
+            core::task::Poll::Ready(Result::Ok(()))
+        }
+    }
+
+    /// 设备读写与取消信号竞速：已取消的令牌必须在设备 Pending 时胜出。
+    /// - 测试目标：smol 设备适配器不再忽略取消令牌。
+    /// - 测试手段：`PendingDev_` 的读写永远 Pending，用 `CancelledToken` 驱动
+    ///   `read_async` / `write_async`。
+    /// - 判定标准：两个方向都返回右侧错误，标签分别为 `Read/WriteErrTag::Cancelled`。
+    #[test]
+    fn device_io_honours_cancellation_() {
+        use abs_cancel::{CancelledToken, TrMayCancel};
+
+        futures_lite::future::block_on(async {
+            let mut dev = PendingDev_;
+            let mut input = ReadAsInput::new(&mut dev);
+            let mut target = [MaybeUninit::<u8>::uninit(); 4];
+            let some = input
+                .read_async(&mut target)
+                .may_cancel_with(CancelledToken::new())
+                .await;
+            let err = some
+                .pick_right()
+                .expect("pending device read should be cancelled");
+            assert_eq!(err.tag(), ReadErrTag::Cancelled);
+
+            let mut wdev = PendingDev_;
+            let mut output = WriteAsOutput::new(&mut wdev);
+            let source = [MaybeUninit::new(1u8), MaybeUninit::new(2u8)];
+            let some = output
+                .write_async(&source)
+                .may_cancel_with(CancelledToken::new())
+                .await;
+            let err = some
+                .pick_right()
+                .expect("pending device write should be cancelled");
+            assert_eq!(err.tag(), WriteErrTag::Cancelled);
+        });
     }
 }

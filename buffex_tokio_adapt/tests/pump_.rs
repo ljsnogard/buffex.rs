@@ -17,6 +17,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
     vec,
     vec::Vec,
 };
@@ -31,6 +32,8 @@ use buffex_tokio_adapt::{
     TrAllocConfig, BuffRead, BuffWrite,
     DefaultAllocConfig, InvalidCapacity, RingBufOf,
 };
+use abs_buff::x_deps::abs_cancel::{CancelledToken, TrMayCancel};
+use buffex::ring::ConsumerError;
 
 /// 确定性负载：第 `i` 个字节为 `(i % 251) as u8`。
 fn payload_(len: usize) -> Vec<u8> {
@@ -491,4 +494,32 @@ async fn buff_read_survives_short_reads_() {
     assert!(closing, "设备耗尽后应报 Closing");
     assert_eq!(got, payload, "短读路径不应丢字节或乱序");
     assert!(rx.take_error().is_none(), "正常 EOF 不应记成设备错误");
+}
+
+
+/// 验证 `BuffRead` 在设备永远 Pending 时能被取消令牌终止。
+/// Verify `BuffRead` is terminated by a cancellation token while the device is pending.
+///
+/// - 测试目标 / Goal：设备读与取消信号竞速，取消不会被记成粘性设备错误。
+/// - 手段 / Method：`tokio::io::duplex` 的对端不写任何数据（设备读永远
+///   Pending），用已取消的 `CancelledToken` 驱动 `BuffRead::read_async`。
+/// - 判断 / Assert：5 秒内返回 `ConsumerError::Cancelled`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn buff_read_honours_cancellation_while_device_pending_() {
+    let (_peer, dev) = tokio::io::duplex(64);
+    let mut rx =
+        BuffRead::<_, DefaultAllocConfig>::try_new(dev, 64, DefaultAllocConfig)
+            .expect("容量合法");
+    let demand = Demand::at_least(1);
+    let some = tokio::time::timeout(
+        Duration::from_secs(5),
+        rx.read_async(&demand)
+            .may_cancel_with(CancelledToken::new()),
+    )
+    .await
+    .expect("read cancellation should complete within 5s");
+    assert!(
+        matches!(some.pick_right(), Option::Some(ConsumerError::Cancelled)),
+        "设备 park 应被取消令牌终止"
+    );
 }

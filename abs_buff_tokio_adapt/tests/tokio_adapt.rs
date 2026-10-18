@@ -1,15 +1,21 @@
 //! `ReadAsInput` / `WriteAsOutput` 的单元测试与真实 TCP 回环测试。
 
-use std::{mem::MaybeUninit, pin::Pin};
+use core::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use std::{io, mem::MaybeUninit, time::Duration};
 
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
 };
 
 use abs_buff::{
     Demand,
     buffer::{SegmMut, SegmReclaim, SegmRef},
+    error::{ReadErrTag, WriteErrTag},
+    x_deps::abs_cancel::{CancelledToken, TrMayCancel},
 };
 use abs_buff_testkit::read_initialized;
 use abs_buff_tokio_adapt::{ReadAsInput, WriteAsOutput};
@@ -206,4 +212,94 @@ async fn read_as_input_reports_eof_with_error() {
         res.as_ref().pick_right().is_some(),
         "EOF 应当以错误形式返回：{res:?}"
     );
+}
+
+
+/// 永不就绪的测试设备：读写都返回 `Pending`，用于验证取消信号与设备等待竞速。
+///
+/// A never-ready test device whose reads and writes always return `Pending`.
+struct PendingIo_;
+
+impl AsyncRead for PendingIo_ {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for PendingIo_ {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// 验证 `ReadAsInput` 在设备永远 Pending 时能被取消令牌终止。
+/// Verify `ReadAsInput` is terminated by a cancellation token while the device is pending.
+///
+/// - 测试目标 / Goal：设备读与取消信号竞速，取消不会被忽略。
+/// - 手段 / Method：`PendingIo_` 的读永远 `Pending`，以已取消的
+///   `CancelledToken` 驱动 `read_async`。
+/// - 判断 / Assert：5 秒内返回右侧错误，标签为 `ReadErrTag::Cancelled`。
+#[tokio::test]
+async fn read_as_input_honours_cancellation_() {
+    let mut dev = PendingIo_;
+    let mut input = ReadAsInput::new(&mut dev);
+    let mut target = [MaybeUninit::<u8>::uninit(); 4];
+    let some = tokio::time::timeout(
+        Duration::from_secs(5),
+        input
+            .read_async(&mut target)
+            .may_cancel_with(CancelledToken::new()),
+    )
+    .await
+    .expect("read cancellation should complete within 5s");
+    let err = some
+        .pick_right()
+        .expect("pending device read should be cancelled");
+    assert_eq!(err.tag(), ReadErrTag::Cancelled);
+}
+
+/// 验证 `WriteAsOutput` 在设备永远 Pending 时能被取消令牌终止。
+/// Verify `WriteAsOutput` is terminated by a cancellation token while the device is pending.
+///
+/// - 测试目标 / Goal：设备写与取消信号竞速，取消不会被忽略。
+/// - 手段 / Method：`PendingIo_` 的写永远 `Pending`，以已取消的
+///   `CancelledToken` 驱动 `write_async`。
+/// - 判断 / Assert：5 秒内返回右侧错误，标签为 `WriteErrTag::Cancelled`。
+#[tokio::test]
+async fn write_as_output_honours_cancellation_() {
+    let mut dev = PendingIo_;
+    let mut output = WriteAsOutput::new(&mut dev);
+    let source = [
+        MaybeUninit::new(1u8),
+        MaybeUninit::new(2u8),
+        MaybeUninit::new(3u8),
+    ];
+    let some = tokio::time::timeout(
+        Duration::from_secs(5),
+        output
+            .write_async(&source)
+            .may_cancel_with(CancelledToken::new()),
+    )
+    .await
+    .expect("write cancellation should complete within 5s");
+    let err = some
+        .pick_right()
+        .expect("pending device write should be cancelled");
+    assert_eq!(err.tag(), WriteErrTag::Cancelled);
 }

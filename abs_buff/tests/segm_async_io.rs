@@ -50,6 +50,7 @@
 // 类型，因此需要把 `abs_buff::x_deps` 中的重导出引入本 crate 的作用域，使该路径
 // 能够解析（宏按 trait 路径最后一段匹配约束，正是为兼容这种重导出路径）。
 use abs_buff::x_deps::abs_cancel;
+use abs_cancel::{TrCancellationToken, ok_or::XtOkOr};
 
 use core::{mem::MaybeUninit, pin::Pin};
 use std::{path::PathBuf, vec, vec::Vec};
@@ -111,10 +112,10 @@ impl FileInput {
 async fn file_input_read_async_<'f, TyTok>(
     input: &'f mut FileInput,
     target: &'f mut [MaybeUninit<u8>],
-    _token: TyTok,
+    token: TyTok,
 ) -> SomeOf<usize, TaggedError<std::io::Error, ReadErrTag>>
 where
-    TyTok: abs_cancel::TrCancellationToken,
+    TyTok: TrCancellationToken,
 {
     input.calls_ += 1;
     if input.stalls_left_ > 0 {
@@ -131,7 +132,18 @@ where
     let pos = input.pos_;
     // compio 的 `read_at` 要求按值传入 `IoBufMut`，因此先读进 owned 临时缓冲，
     // 再把有效前缀写回调用方的 `MaybeUninit` 目标。
-    let BufResult(res, temp) = input.file_.read_at(vec![0u8; want], pos).await;
+    // 设备读与取消信号竞速；令牌取消时尚未读入任何字节，丢弃 future 不丢数据。
+    let read = input
+        .file_
+        .read_at(vec![0u8; want], pos)
+        .ok_or(token.cancellation())
+        .await;
+    let Result::Ok(BufResult(res, temp)) = read else {
+        return SomeOf::new_right(TaggedError::new(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "read cancelled by token"),
+            ReadErrTag::Cancelled,
+        ));
+    };
     match res {
         Result::Ok(0) => SomeOf::new_right(TaggedError::new(
             std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "文件已读完"),
@@ -201,10 +213,10 @@ impl FileOutput {
 async fn file_output_write_async_<'f, TyTok>(
     output: &'f mut FileOutput,
     source: &'f [MaybeUninit<u8>],
-    _token: TyTok,
+    token: TyTok,
 ) -> SomeOf<usize, TaggedError<std::io::Error, WriteErrTag>>
 where
-    TyTok: abs_cancel::TrCancellationToken,
+    TyTok: TrCancellationToken,
 {
     output.calls_ += 1;
     if output.stalls_left_ > 0 {
@@ -225,7 +237,18 @@ where
     }
     .to_vec();
     let pos = output.pos_;
-    let BufResult(res, _) = output.file_.write_at(owned, pos).await;
+    // 与读方向对称：先 poll 设备写，只有仍 Pending 时取消才胜出。
+    let write = output
+        .file_
+        .write_at(owned, pos)
+        .ok_or(token.cancellation())
+        .await;
+    let Result::Ok(BufResult(res, _)) = write else {
+        return SomeOf::new_right(TaggedError::new(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "write cancelled by token"),
+            WriteErrTag::Cancelled,
+        ));
+    };
     match res {
         Result::Ok(n) => {
             output.pos_ += n as u64;

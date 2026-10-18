@@ -26,15 +26,16 @@ use std::{
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
     buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
-    error::ReadErrTag,
-    x_deps::abs_cancel::CancelledToken,
+    error::{ReadErrTag, WriteErrTag},
+    x_deps::abs_cancel::{CancelledToken, TrMayCancel},
 };
 use buffex::{
     ring::{ConsumerError, Ring, ProducerError},
     x_deps::abs_buff,
 };
 use buffex_compio_adapt::{
-    BuffRead, BuffWrite, DefaultAllocConfig, RingBufOf, TrAllocConfig, TryNewError,
+    BuffRead, BuffWrite, DefaultAllocConfig, ReadAsInput, RingBufOf, TrAllocConfig,
+    TryNewError, WriteAsOutput,
 };
 use compio::{
     buf::{BufResult, IoBuf, IoBufMut},
@@ -862,4 +863,40 @@ fn segment_types_are_abs_buff_segments_() {
 
     assert_read_::<SliceDevice, DefaultAllocConfig, buffex_compio_adapt::SharedRingOf<DefaultAllocConfig>>();
     assert_write_::<CollectDevice, DefaultAllocConfig, buffex_compio_adapt::SharedRingOf<DefaultAllocConfig>>();
+}
+
+
+/// 设备读写与取消信号竞速：已取消的令牌必须在设备 Pending 时胜出。
+/// - 测试目标：compio 设备适配器不再忽略取消令牌。
+/// - 测试手段：`PendingDevice` / `PendingWriteDevice` 的读写永远挂起，用
+///   `CancelledToken` 驱动 `ReadAsInput` / `WriteAsOutput`。
+/// - 判定标准：两个方向都返回右侧错误，标签分别为 `Read/WriteErrTag::Cancelled`。
+#[compio::test]
+async fn device_io_honours_cancellation_() {
+    let probe = Rc::new(());
+    let mut dev = PendingDevice {
+        probe_: probe.clone(),
+    };
+    let mut input = ReadAsInput::new(&mut dev);
+    let mut target = [MaybeUninit::<u8>::uninit(); 8];
+    let some = input
+        .read_async(&mut target)
+        .may_cancel_with(CancelledToken::new())
+        .await;
+    let err = some
+        .pick_right()
+        .expect("pending device read should be cancelled");
+    assert_eq!(err.tag(), ReadErrTag::Cancelled);
+
+    let mut wdev = PendingWriteDevice { probe_: probe };
+    let mut output = WriteAsOutput::new(&mut wdev);
+    let source = [MaybeUninit::new(1u8), MaybeUninit::new(2u8)];
+    let some = output
+        .write_async(&source)
+        .may_cancel_with(CancelledToken::new())
+        .await;
+    let err = some
+        .pick_right()
+        .expect("pending device write should be cancelled");
+    assert_eq!(err.tag(), WriteErrTag::Cancelled);
 }

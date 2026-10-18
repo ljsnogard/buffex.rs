@@ -32,6 +32,7 @@ use abs_buff::{
     io::{TrInput, TrOutput},
     x_deps::{abs_cancel, anylr::SomeOf},
 };
+use abs_cancel::{TrCancellationToken, ok_or::XtOkOr};
 use buffex::x_deps::abs_buff;
 use compio::{
     buf::{BufResult, IoBuf, IoBufMut, SetLen},
@@ -101,11 +102,11 @@ where
 async fn compio_input_read_impl_async_<'f, R, C>(
     input: &'f mut R,
     target: &'f mut [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<std::io::Error, ReadErrTag>>
 where
     R: AsyncRead,
-    C: abs_cancel::TrCancellationToken,
+    C: TrCancellationToken,
 {
     if target.is_empty() {
         // 空目标：没有可写窗口，也没读任何字节。这是「没有请求」而不是「读到 0」，
@@ -115,7 +116,14 @@ where
     // compio 的 `read` 要求按值传入 `'static` 的 `IoBufMut`，因此先读进 owned
     // 临时缓冲，再把有效前缀写回调用方的 `MaybeUninit` 目标。
     let temp: Vec<u8> = vec![0u8; target.len()];
-    let BufResult(res, temp) = input.read(temp).await;
+    // 设备读与取消信号竞速；取消时尚未读入任何字节，丢弃 future 不丢数据。
+    let read = input.read(temp).ok_or(token.cancellation()).await;
+    let Result::Ok(BufResult(res, temp)) = read else {
+        return SomeOf::new_right(TaggedError::new(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "read cancelled by token"),
+            ReadErrTag::Cancelled,
+        ));
+    };
     match res {
         // 读到 0 = EOF：`abs_buff` 要求以（终止性标签的）错误表达，否则段级搬移会 panic。
         Result::Ok(0) => SomeOf::new_right(TaggedError::new(
@@ -285,11 +293,11 @@ where
 async fn compio_input_read_owned_async_<'f, R, C>(
     input: &'f mut ReadAsInputOwned<R>,
     target: &'f mut [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<std::io::Error, ReadErrTag>>
 where
     R: AsyncRead,
-    C: abs_cancel::TrCancellationToken,
+    C: TrCancellationToken,
 {
     if target.is_empty() {
         return SomeOf::new_left(0usize);
@@ -301,7 +309,14 @@ where
     input.stage_.set_window_(target.len());
     // 把中转缓冲按值交给 compio（这是它的接口要求），读完再放回。
     let stage = core::mem::replace(&mut input.stage_, Stage_::with_capacity_(0usize));
-    let BufResult(res, stage) = input.dev_.read(stage).await;
+    // 取消时 `stage` 随被丢弃的设备 future 一起释放；下次调用按需重新分配。
+    let read = input.dev_.read(stage).ok_or(token.cancellation()).await;
+    let Result::Ok(BufResult(res, stage)) = read else {
+        return SomeOf::new_right(TaggedError::new(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "read cancelled by token"),
+            ReadErrTag::Cancelled,
+        ));
+    };
     input.stage_ = stage;
     match res {
         Result::Ok(0) => SomeOf::new_right(TaggedError::new(
@@ -397,11 +412,11 @@ fn as_init_bytes_(source: &[MaybeUninit<u8>]) -> &[u8] {
 async fn compio_output_write_impl_async_<'f, W, C>(
     output: &'f mut W,
     source: &'f [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<std::io::Error, WriteErrTag>>
 where
     W: AsyncWrite,
-    C: abs_cancel::TrCancellationToken,
+    C: TrCancellationToken,
 {
     if source.is_empty() {
         return SomeOf::new_left(0usize);
@@ -409,7 +424,14 @@ where
     // compio 的 `write` 要求按值传入 `'static` 的 `IoBuf`，因此先把 source 复制进
     // owned 缓冲。
     let owned: Vec<u8> = as_init_bytes_(source).to_vec();
-    let BufResult(res, _owned) = output.write(owned).await;
+    // 先 poll 设备写；已接收的字节优先如实回报，只有仍 Pending 时取消才胜出。
+    let write = output.write(owned).ok_or(token.cancellation()).await;
+    let Result::Ok(BufResult(res, _owned)) = write else {
+        return SomeOf::new_right(TaggedError::new(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "write cancelled by token"),
+            WriteErrTag::Cancelled,
+        ));
+    };
     match res {
         Result::Ok(n) => SomeOf::new_left(n),
         Result::Err(err) => SomeOf::new_right(TaggedError::new(
@@ -499,11 +521,11 @@ where
 async fn compio_output_write_owned_async_<'f, W, C>(
     output: &'f mut WriteAsOutputOwned<W>,
     source: &'f [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<std::io::Error, WriteErrTag>>
 where
     W: AsyncWrite,
-    C: abs_cancel::TrCancellationToken,
+    C: TrCancellationToken,
 {
     if source.is_empty() {
         return SomeOf::new_left(0usize);
@@ -513,7 +535,14 @@ where
     let mut stage = core::mem::take(&mut output.stage_);
     stage.clear();
     stage.extend_from_slice(bytes);
-    let BufResult(res, stage) = output.dev_.write(stage).await;
+    // 取消时 `stage` 随被丢弃的设备 future 一起释放；下次调用按需重新分配。
+    let write = output.dev_.write(stage).ok_or(token.cancellation()).await;
+    let Result::Ok(BufResult(res, stage)) = write else {
+        return SomeOf::new_right(TaggedError::new(
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "write cancelled by token"),
+            WriteErrTag::Cancelled,
+        ));
+    };
     output.stage_ = stage;
     match res {
         Result::Ok(n) => SomeOf::new_left(n),

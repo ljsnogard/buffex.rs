@@ -6,7 +6,7 @@ use abs_buff::{
     io::TrInput,
     x_deps::{abs_cancel, anylr},
 };
-use abs_cancel::TrCancellationToken;
+use abs_cancel::{TrCancellationToken, ok_or::XtOkOr};
 use anylr::SomeOf;
 
 pub struct ReadAsInput<'a, R>(&'a mut R)
@@ -59,7 +59,7 @@ where
 async fn input_read_impl_async_<'f, R, C>(
     input: &'f mut R,
     target: &'f mut [MaybeUninit<u8>],
-    _token: C,
+    token: C,
 ) -> SomeOf<usize, TaggedError<std::io::Error, ReadErrTag>>
 where
     R: tokio::io::AsyncRead + Unpin,
@@ -68,14 +68,23 @@ where
     let size = target.len();
     let buff = target.as_mut_ptr() as *mut u8;
     let buff = unsafe { slice::from_raw_parts_mut(buff, size) };
-    let got = <R as tokio::io::AsyncReadExt>::read(input, buff).await;
+    // 设备读与取消信号竞速：`OkOr` 先 poll 设备读，因此设备已完成时优先交付
+    // 数据；只有设备仍 Pending 时才让取消胜出。被取消时尚未读入任何字节，
+    // 丢弃读 future 不会造成数据丢失。
+    let got = <R as tokio::io::AsyncReadExt>::read(input, buff)
+        .ok_or(token.cancellation())
+        .await;
     match got {
         // 读到 0 = 流结束（tokio 约定）；`abs_buff` 要求以错误表达，否则会 panic。
-        Result::Ok(0) => SomeOf::new_right(TaggedError::new(
+        Result::Ok(Result::Ok(0)) => SomeOf::new_right(TaggedError::new(
             io::Error::from(io::ErrorKind::UnexpectedEof),
             ReadErrTag::Closing,
         )),
-        Result::Ok(n) => SomeOf::new_left(n),
-        Result::Err(e) => SomeOf::new_right((e, ReadErrTag::Propagated).into()),
+        Result::Ok(Result::Ok(n)) => SomeOf::new_left(n),
+        Result::Ok(Result::Err(e)) => SomeOf::new_right((e, ReadErrTag::Propagated).into()),
+        Result::Err(_) => SomeOf::new_right(TaggedError::new(
+            io::Error::new(io::ErrorKind::Interrupted, "read cancelled by token"),
+            ReadErrTag::Cancelled,
+        )),
     }
 }

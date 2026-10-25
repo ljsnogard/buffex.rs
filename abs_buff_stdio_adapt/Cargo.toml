@@ -3,7 +3,7 @@ name = "abs_buff_stdio_adapt"
 version = "0.3.0"
 edition = "2024"
 description = "Adapter to make std::io::{Read, Write} fit for abs_buff TrBuffRead/TrBuffWrite."
-license = "MIT/Apache-2.0"
+license.workspace = true
 
 [dependencies]
 abs_buff = { path = "../abs_buff" }

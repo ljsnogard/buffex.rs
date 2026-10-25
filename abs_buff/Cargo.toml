@@ -7,7 +7,7 @@ description = "ABStraction of BUFFered IO"
 repository = "https://github.com/ljsnogard/abs_buff"
 keywords = ["IO", "buffer"]
 categories = ["no-std"]
-license = "MIT/Apache-2.0"
+license.workspace = true
 
 [dependencies]
 anylr = { git = "https://gitee.com/lino_snsalias/anylr.rs.git", branch = "dev/0.2.0" }

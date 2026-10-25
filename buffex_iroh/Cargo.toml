@@ -5,7 +5,7 @@ version = "0.1.0"
 
 authors = ["lino <lino_snsalias@outlook.com>"]
 description = "Send or receive data through a ring buffer attached to the IROH stream."
-license = "MIT/Apache-2.0"
+license.workspace = true
 readme = "README.md"
 
 [dependencies]

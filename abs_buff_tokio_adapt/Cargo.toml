@@ -3,7 +3,7 @@ name = "abs_buff_tokio_adapt"
 version = "0.3.0"
 edition = "2024"
 description = "Tokio AsyncRead/AsyncWrite adapters for abs_buff TrInput/TrOutput."
-license = "MIT/Apache-2.0"
+license.workspace = true
 
 [dependencies]
 abs_buff = { path = "../abs_buff" }

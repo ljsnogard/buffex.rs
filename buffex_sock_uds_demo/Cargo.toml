@@ -9,7 +9,7 @@ name = "buffex_sock_uds_demo"
 version = "0.3.0"
 edition = "2024"
 description = "两个进程分别以 buffex_tokio_adapt / buffex_compio_adapt 为通信底座，在 TCP 与 UNIX domain socket 上做收发与 benchmark 的 demo。"
-license = "MIT/Apache-2.0"
+license.workspace = true
 
 [dependencies]
 # `buffex` 与两个适配器都走**本机同级路径**：适配器刚改过「读侧有数据就交付 /

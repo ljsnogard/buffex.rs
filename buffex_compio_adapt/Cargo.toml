@@ -3,7 +3,7 @@ name = "buffex_compio_adapt"
 version = "0.3.0"
 edition = "2024"
 description = "把任意 compio AsyncRead/AsyncWrite 设备接上 buffex 环的 TrBuffRead/TrBuffWrite 适配器。"
-license = "MIT/Apache-2.0"
+license.workspace = true
 
 [dependencies]
 buffex = { path = "../buffex" }

@@ -85,9 +85,9 @@ where
 
 /// 拥有一个只读切片引用的读段。
 ///
-/// 由 `&[T]`、`&mut [T]` 或 `&[MaybeUninit<T>]`（均要求 `T: Copy`）经
-/// [`IntoSegmRef`] 转换而来。消费进度记录在段自身，不会回写调用方的切片
-/// 引用。
+/// 由 `&[T]`、`&mut [T]`（`T: Copy`）或 `&[MaybeUninit<T>]`（由调用方保证
+/// 已初始化）经 [`IntoSegmRef`] 转换而来。消费进度记录在段自身，不会回写
+/// 调用方的切片引用。
 ///
 /// # Examples
 ///
@@ -272,14 +272,12 @@ impl<'a, T> TrSegmMut<'a, T> for SliceSegmMut<'a, T> {
 /// # 安全前提
 ///
 /// `MaybeUninit<T>` 只描述存储布局，不保证初始化状态。调用方必须保证切片中
-/// **即将被读取的**元素已经初始化；这与 [`MaybeUninit::assume_init_ref`] 的
-/// 契约一致。`T: Copy` 同时保证搬出的元素不会与源切片的所有者形成重复释放。
+/// **即将被读取的**元素已经初始化，并且每个已初始化的槽位只被搬出一次；这与
+/// [`MaybeUninit::assume_init_read`] 的契约一致。`MaybeUninit<T>` 自身不会
+/// drop 其内部值，因此搬出后由目标端接管该值的 drop 责任。
 ///
-/// [`MaybeUninit::assume_init_ref`]: core::mem::MaybeUninit::assume_init_ref
-impl<'a, T> IntoSegmRef<'a, T> for &'a [MaybeUninit<T>]
-where
-    T: Copy,
-{
+/// [`MaybeUninit::assume_init_read`]: core::mem::MaybeUninit::assume_init_read
+impl<'a, T> IntoSegmRef<'a, T> for &'a [MaybeUninit<T>] {
     type IntoSegmRef = SliceSegmRef<'a, T>;
 
     fn into_segm_ref(self) -> Self::IntoSegmRef {
@@ -288,8 +286,7 @@ where
         // SAFETY:
         // - `MaybeUninit<T>` 与 `T` 具有相同的大小和对齐，指针来自有效切片，
         //   长度不变，故范围有效；
-        // - 调用方按 impl 文档保证元素已初始化；
-        // - `T: Copy` 保证搬出的元素不会与源切片的所有者形成重复释放。
+        // - 调用方按 impl 文档保证元素已初始化且只搬出一次。
         let source: &'a [T] = unsafe { slice::from_raw_parts(ptr, len) };
         SliceSegmRef::new_(source)
     }
@@ -350,6 +347,8 @@ where
 
 #[cfg(test)]
 mod tests_ {
+    use std::{string::String, vec::Vec};
+
     use super::*;
 
     /// 验证 `&[T]` 可直接作为 `IntoSegmRef` 源，把元素搬进 `&mut [MaybeUninit<T>]`。
@@ -484,37 +483,40 @@ mod tests_ {
     ///   的前缀可以搬入 `&mut [MaybeUninit<T>]` 目标。
     ///   / An initialized prefix of `&[MaybeUninit<T>]` can be moved into a
     ///   `&mut [MaybeUninit<T>]` target through the `IntoSegmRef` adaptation.
-    /// - 测试手段 / Method：源为 3 个 `MaybeUninit::new` 槽位，目标为 4 个空槽，
-    ///   调用 `move_items_from`。 / Call `move_items_from` with 3 initialized
-    ///   `MaybeUninit::new` source slots and 4 empty target slots.
-    /// - 判定标准 / Criteria：返回 3，目标剩余 1，前 3 个槽位为 `[11, 12, 13]`。
-    ///   / It returns 3, the target has 1 free slot, and the first 3 slots are
-    ///   `[11, 12, 13]`.
+    /// - 测试手段 / Method：源为 3 个 `MaybeUninit::new(String)` 槽位（`String`
+    ///   非 `Copy`，用于确认该实现不要求 `T: Copy`），目标为 4 个空槽，调用
+    ///   `move_items_from`。 / Call `move_items_from` with 3 initialized
+    ///   `MaybeUninit::new(String)` source slots (`String` is not `Copy`, which
+    ///   confirms this impl does not require `T: Copy`) and 4 empty target slots.
+    /// - 判定标准 / Criteria：返回 3，目标剩余 1，前 3 个槽位为 `"a"`、`"b"`、
+    ///   `"c"`。 / It returns 3, the target has 1 free slot, and the first 3 slots
+    ///   are `"a"`, `"b"`, and `"c"`.
     #[test]
     fn slice_maybeuninit_intosegm_ref_moves_into_uninit_target() {
         let src = [
-            MaybeUninit::new(11u32),
-            MaybeUninit::new(12u32),
-            MaybeUninit::new(13u32),
+            MaybeUninit::new(String::from("a")),
+            MaybeUninit::new(String::from("b")),
+            MaybeUninit::new(String::from("c")),
         ];
-        let mut dst = [MaybeUninit::<u32>::uninit(); 4];
+        let mut dst: [MaybeUninit<String>; 4] =
+            core::array::from_fn(|_| MaybeUninit::uninit());
 
         {
-            let mut target = <&mut [MaybeUninit<u32>] as IntoSegmMut<
+            let mut target = <&mut [MaybeUninit<String>] as IntoSegmMut<
                 '_,
-                u32,
+                String,
             >>::into_segm_mut(dst.as_mut_slice());
             let moved = target.move_items_from(src.as_slice());
             assert_eq!(moved, 3);
             assert_eq!(TrSegmView::least_count(&target), 1);
         }
 
-        let mut got = [0u32; 3];
-        for (slot, out) in dst[..3].iter().zip(got.iter_mut()) {
+        let mut got = Vec::new();
+        for slot in &dst[..3] {
             // SAFETY: 上面已确认前 3 个槽位被初始化。
-            *out = unsafe { slot.assume_init() };
+            got.push(unsafe { slot.assume_init_read() });
         }
-        assert_eq!(got, [11u32, 12, 13]);
+        assert_eq!(got, ["a", "b", "c"]);
     }
 
     /// 验证切片适配段支持 `take_segm_ref` / `take_segm_mut` 的部分借出。

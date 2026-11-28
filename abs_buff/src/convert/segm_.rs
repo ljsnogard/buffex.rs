@@ -7,23 +7,23 @@ use crate::buffer::{TrSegmMut, TrSegmRef};
 ///
 /// - `&'a [T]`（`T: Copy`）；
 /// - `&'a mut [T]`（`T: Copy`）；
-/// - `&'a [MaybeUninit<T>]`（`T: Copy`，调用方保证元素已初始化）。
+/// - `&'a [MaybeUninit<T>]`（调用方保证元素已初始化）。
 ///
 /// 切片段按值拥有切片引用，消费进度只记录在段自身，不回写调用方的引用。
 ///
 /// # `&[MaybeUninit<T>]` 的约定
 ///
 /// `MaybeUninit<T>` 只描述存储布局，不保证初始化状态；本实现遵循
-/// [`MaybeUninit::assume_init_ref`] 的契约，把“元素已初始化”的判断交给持有
-/// `&[MaybeUninit<T>]` 的调用方。`T: Copy` 保证搬出的元素不会与源切片的所有者
-/// 形成重复释放。
+/// [`MaybeUninit::assume_init_read`] 的契约，把“元素已初始化、且每个槽位只搬出
+/// 一次”的判断交给持有 `&[MaybeUninit<T>]` 的调用方。`MaybeUninit<T>` 自身不会
+/// drop 内部值，搬出后的 drop 责任由目标端接管。
 ///
 /// 直接调用 `into_segm_ref()` 时，`&[MaybeUninit<T>]` 也可能匹配 `&[T]`（取
 /// `T = MaybeUninit<U>`）的实现，需要 turbofish 指定元素类型，例如
 /// `IntoSegmRef::<u8>::into_segm_ref(slots)`；作为
 /// [`TrSegmMut::move_items_from`] 的参数使用时，元素类型由目标段决定，无需标注。
 ///
-/// [`MaybeUninit::assume_init_ref`]: core::mem::MaybeUninit::assume_init_ref
+/// [`MaybeUninit::assume_init_read`]: core::mem::MaybeUninit::assume_init_read
 ///
 /// # Examples
 ///

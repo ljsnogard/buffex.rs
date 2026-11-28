@@ -2,7 +2,9 @@
 //!
 //! - [`IntoBuffTryRead`] / [`IntoBuffRead`] / [`IntoBuffTryWrite`] /
 //!   [`IntoBuffWrite`] / [`IntoBuffTryFlush`] / [`IntoBuffFlush`]：把具体类型
-//!   适配成缓冲读写/刷新 trait；
+//!   适配成缓冲读写/刷新 trait。`&[T]` / `&mut [T]` 已直接实现
+//!   `TrBuffRead` / `TrBuffWrite` 等切片设备 trait，因此也会经 blanket impl
+//!   自动获得这些 `IntoBuff*` 转换；
 //! - [`IntoSegmRef`] / [`IntoSegmMut`]：把容器或已有段转换为
 //!   [`TrSegmRef`](crate::buffer::TrSegmRef) /
 //!   [`TrSegmMut`](crate::buffer::TrSegmMut)，供

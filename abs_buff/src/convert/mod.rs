@@ -2,9 +2,14 @@
 //!
 //! - [`IntoBuffTryRead`] / [`IntoBuffRead`] / [`IntoBuffTryWrite`] /
 //!   [`IntoBuffWrite`] / [`IntoBuffTryFlush`] / [`IntoBuffFlush`]：把具体类型
-//!   适配成缓冲读写/刷新 trait。`&[T]` / `&mut [T]` 已直接实现
-//!   `TrBuffRead` / `TrBuffWrite` 等切片设备 trait，因此也会经 blanket impl
-//!   自动获得这些 `IntoBuff*` 转换；
+//!   适配成缓冲读写/刷新 trait。`&[T]` / `&mut [T]` 不直接实现 `TrBuff*`，
+//!   而是实现这些转换，返回 [`SliceBuffRead`](crate::SliceBuffRead) /
+//!   [`SliceBuffWrite`](crate::SliceBuffWrite) 包装类型；
+//!
+//! 注意：`&[T]` / `&mut [T]` 的 `IntoBuff*` 实现与「所有 `B: TrBuffRead`
+//! 自动获得 `IntoBuffRead`」的 blanket impl 在 coherence 上不能共存。因此
+//! 本 crate 不再提供后者：需要 reflexive 转换的类型应显式实现
+//! `IntoBuff*`（切片包装类型已经实现）；
 //! - [`IntoSegmRef`] / [`IntoSegmMut`]：把容器或已有段转换为
 //!   [`TrSegmRef`](crate::buffer::TrSegmRef) /
 //!   [`TrSegmMut`](crate::buffer::TrSegmMut)，供

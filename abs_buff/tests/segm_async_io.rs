@@ -5,8 +5,8 @@
 //!
 //! 1. `SegmRef::move_items_to_output_async`：`SegmRef` 的关联函数，单步搬移；
 //! 2. `SegmMut::move_items_from_input_async`：`SegmMut` 的关联函数，单步搬移；
-//! 3. `TrBuffSegmRef::move_items_into_output_async`：trait provided method，循环聚合；
-//! 4. `TrBuffSegmMut::move_items_from_input_async`：trait provided method，循环聚合。
+//! 3. `TrSegmRef::move_items_into_output_async`：trait provided method，循环聚合；
+//! 4. `TrSegmMut::move_items_from_input_async`：trait provided method，循环聚合。
 //!
 //! 所有测试都用 `#[compio::test]` 接入 compio 的真实异步运行时；数据交换的对端是
 //! **真实磁盘文件**（`compio::fs::File`，读写经 io_uring 完成事件），既不手写
@@ -57,7 +57,7 @@ use std::{path::PathBuf, vec, vec::Vec};
 
 use abs_buff::{
     Demand,
-    buffer::{SegmMut, SegmReclaim, SegmRef, TrBuffSegmMut, TrBuffSegmRef},
+    buffer::{SegmMut, SegmReclaim, SegmRef, TrSegmMut, TrSegmRef},
     error::{ReadErrTag, TaggedError, WriteErrTag},
     gen_may_cancel_future,
     io::{TrInput, TrOutput},
@@ -510,22 +510,31 @@ async fn segm_mut_move_items_from_input_async_moves_nothing_into_full_target() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. TrBuffSegmRef::move_items_into_output_async（provided method，循环）
+// 3. TrSegmRef::move_items_into_output_async（provided method，循环）
 // ---------------------------------------------------------------------------
 
-/// 验证 `TrBuffSegmRef::move_items_into_output_async` 的循环重试与搬移量聚合。
-/// - 测试目标：provided method 循环调用单步搬移，直到段被消费空或达到需求允许的最大
-///   数量（含端点）；把各轮搬移量累加后返回；遇到「暂时写不进去」的可重试错误
-///   （`WriteErrTag::Stuffed`）继续重试，而不是把错误抛给调用方。
-/// - 测试手段：5 字节段 `[1, 2, 3, 4, 5]` 配真实文件输出设备，设备前 3 次写入返回
-///   `Stuffed`（不落盘），此后正常写入；第 1 次调用需求为 `exactly(3)`（恰好 3 个），
-///   第 2 次为 `at_least(1)`（把剩余搬完），第 3 次在已空的段上再调用一次。
-/// - 判定标准：三次返回的搬移量依次为 3、2、0；段剩余量依次为 2、0、0；第 1 次调用后
-///   设备的 3 次可重试错误被循环全部消化（`stalls_left_ == 0`）且随后写入成功；三次
-///   调用共触碰设备 5 次（4 次属于第 1 次调用、1 次属于第 2 次调用，第 3 次调用不触碰
-///   设备）；读回的文件恰好为 `[1, 2, 3, 4, 5]`；段 drop 后回收量为 5。
+/// 验证 `TrSegmRef::move_items_into_output_async` 的循环重试与搬移量聚合。
+/// Verify the retry loop and aggregation of `TrSegmRef::move_items_into_output_async`.
+///
+/// - 测试目标 / Goal：provided method 循环借子段并调用单步搬移，直到段被消费空；
+///   遇到可重试错误（`WriteErrTag::Stuffed`）继续重试并累计成功搬移量。
+///   / The provided method repeatedly borrows child segments and calls the
+///   single-step move until the segment is empty, retrying on `Stuffed` and
+///   accumulating the successful amount.
+/// - 测试手段 / Method：5 字节段 `[1, 2, 3, 4, 5]` 配真实文件输出设备，设备前 3 次
+///   写入返回 `Stuffed`，之后一次写入全部 5 字节；调用一次 provided method，再在
+///   空段上调用一次。
+///   / Use a real file output whose first 3 writes return `Stuffed` and whose next
+///   write accepts all 5 bytes; call the provided method once, then again on the
+///   now-empty segment.
+/// - 判定标准 / Criteria：第一次返回 5、段剩余 0、设备的 3 次可重试错误被消化、
+///   设备调用 4 次、写入位置 5；第二次返回 0 且不再触碰设备；读回文件为原数据，
+///   段 drop 后回收量 5。
+///   / The first call returns 5, leaves 0 items, consumes all 3 stalls, calls the
+///   device 4 times, and writes 5 bytes; the second call returns 0 without touching
+///   the device; the file contains the original data and the reclaim amount is 5.
 #[compio::test]
-async fn tr_buff_segm_ref_move_items_into_output_async_retries_and_aggregates() {
+async fn tr_segm_ref_move_items_into_output_async_retries_and_aggregates() {
     let path = tmp_path_("ref_provided_out");
     let file = File::create(&path).await.expect("创建输出文件");
     // 前 3 次写入返回可重试的「写不进去」，用于驱动 provided method 的重试分支。
@@ -538,40 +547,21 @@ async fn tr_buff_segm_ref_move_items_into_output_async_retries_and_aggregates() 
         SegmReclaim::new(Pin::new(&mut consumed)),
     );
 
-    // 第 1 次调用（显式走 trait provided method）：需求恰好 3 个，3 轮重试后写入 3 个。
-    let demand = Demand::exactly(3);
-    let res = TrBuffSegmRef::move_items_into_output_async(
-        &mut segm, &mut output, &demand,
-    )
-    .await;
-    assert_eq!(left_of_(res, "第 1 次调用"), 3);
-    assert_eq!(segm.least_count(), 2);
+    // 第 1 次调用：没有需求参数，循环把整个段搬完；3 次 Stuffed 由循环消化。
+    let res = TrSegmRef::move_items_into_output_async(&mut segm, &mut output).await;
+    assert_eq!(left_of_(res, "第 1 次调用"), 5);
+    assert_eq!(segm.least_count(), 0);
     assert_eq!(output.stalls_left_, 0, "3 次可重试错误应被循环全部消化");
     assert_eq!(
         output.calls_, 4,
         "第 1 次调用：3 次返回可重试错误 + 1 次真正写入"
     );
+    assert_eq!(output.pos_, 5, "整个段应被写入文件");
 
-    // 第 2 次调用：`at_least(1)` 没有上限 → 循环把段内剩余 2 个搬完。
-    let demand = Demand::at_least(1);
-    let res = TrBuffSegmRef::move_items_into_output_async(
-        &mut segm, &mut output, &demand,
-    )
-    .await;
-    assert_eq!(left_of_(res, "第 2 次调用"), 2);
-    assert_eq!(segm.least_count(), 0);
-
-    // 第 3 次调用：段已空 → 循环入口即退出，返回 0。
-    let demand = Demand::at_least(1);
-    let res = TrBuffSegmRef::move_items_into_output_async(
-        &mut segm, &mut output, &demand,
-    )
-    .await;
-    assert_eq!(left_of_(res, "第 3 次调用"), 0, "空段应立即返回 0");
-    assert_eq!(
-        output.calls_, 5,
-        "第 2 次调用再写 1 次；第 3 次调用不触碰设备"
-    );
+    // 第 2 次调用：段已空 → 循环入口即退出，返回 0 且不触碰设备。
+    let res = TrSegmRef::move_items_into_output_async(&mut segm, &mut output).await;
+    assert_eq!(left_of_(res, "空段调用"), 0, "空段应立即返回 0");
+    assert_eq!(output.calls_, 4, "空段不应触碰设备");
     drop(segm);
 
     assert_eq!(std::fs::read(&path).expect("读回输出文件"), data);
@@ -580,23 +570,33 @@ async fn tr_buff_segm_ref_move_items_into_output_async_retries_and_aggregates() 
 }
 
 // ---------------------------------------------------------------------------
-// 4. TrBuffSegmMut::move_items_from_input_async（provided method，循环）
+// 4. TrSegmMut::move_items_from_input_async（provided method，循环）
 // ---------------------------------------------------------------------------
 
-/// 验证 `TrBuffSegmMut::move_items_from_input_async` 的循环重试与搬移量聚合。
-/// - 测试目标：provided method 循环调用单步读取，直到段被填满、输入耗尽或达到需求
-///   上限；把各轮搬入量累加后返回；遇到「暂时读不到」的可重试错误
-///   （`ReadErrTag::Drained`）继续重试，遇到可终止的 EOF（`ReadErrTag::Closing`）则在
-///   满足需求下界的前提下正常结束。
-/// - 测试手段：8 个空位的段配内容为 `b"ABCDEF"`（6 字节）的真实文件输入设备，设备前
-///   2 次读取返回 `Drained`；第 1 次调用需求为 `exactly(3)`（恰好 3 个），第 2 次为
-///   `at_least(1)`。
-/// - 判定标准：两次返回的搬移量依次为 3、3；段剩余量依次为 5、2；第 1 次调用后设备的
-///   2 次可重试错误被循环全部消化（`stalls_left_ == 0`）；设备共被调用 5 次（2 次重试
-///   + 1 次真读 + 1 次读到 3 字节 + 1 次探到 EOF），读取位置最终为 6；段 drop 后回收量
-///   为 6；底层 8 个槽位的前 6 个恰为 `b"ABCDEF"`。
+/// 验证 `TrSegmMut::move_items_from_input_async` 的循环重试与搬移量聚合。
+/// Verify the retry loop and aggregation of `TrSegmMut::move_items_from_input_async`.
+///
+/// - 测试目标 / Goal：provided method 循环调用单步读取，直到段被填满或输入给出
+///   可终止错误；可重试错误（`ReadErrTag::Drained`）被消化并累计搬入量，遇到
+///   EOF（`ReadErrTag::Closing`）时把已搬入量与错误一起返回。
+///   / The provided method loops over single-step reads until the segment is full
+///   or a terminating error arrives; retryable `Drained` errors are consumed, while
+///   EOF (`Closing`) returns the moved amount together with the error.
+/// - 测试手段 / Method：8 个空位的段配内容为 `b"ABCDEF"`（6 字节）的真实文件输入
+///   设备，设备前 2 次读取返回 `Drained`；调用一次 provided method，再在剩余 2 个
+///   空位上调用一次以观察 EOF。
+///   / Use an 8-slot segment with a real 6-byte file input whose first 2 reads
+///   return `Drained`; call the provided method once, then again on the remaining
+///   2 slots to observe EOF.
+/// - 判定标准 / Criteria：第一次返回「6 个 + `Closing`」，段剩余 2、设备的 2 次
+///   可重试错误被消化、设备共调用 4 次、读取位置 6；第二次不再搬入数据（右侧为
+///   `Closing`），段仍剩 2；段 drop 后回收量 6，底层前 6 个槽位为 `b"ABCDEF"`。
+///   / The first call returns "6 items + `Closing`", leaves 2 slots, consumes both
+///   stalls, calls the device 4 times, and advances the file position to 6; the
+///   second call moves nothing and still returns `Closing`, leaving 2 slots; after
+///   drop the reclaim amount is 6 and the first 6 slots are `b"ABCDEF"`.
 #[compio::test]
-async fn tr_buff_segm_mut_move_items_from_input_async_retries_and_aggregates() {
+async fn tr_segm_mut_move_items_from_input_async_retries_and_aggregates() {
     let path = tmp_path_("mut_provided_in");
     std::fs::write(&path, b"ABCDEF").expect("写入测试夹具");
     let file = File::open(&path).await.expect("打开输入文件");
@@ -610,31 +610,27 @@ async fn tr_buff_segm_mut_move_items_from_input_async_retries_and_aggregates() {
         SegmReclaim::new(Pin::new(&mut consumed)),
     );
 
-    // 第 1 次调用（显式走 trait provided method）：需求恰好 3 个，2 轮重试后搬入 3 个。
-    let demand = Demand::exactly(3);
-    let res = TrBuffSegmMut::move_items_from_input_async(
-        &mut segm, &mut input, &demand,
-    )
-    .await;
-    assert_eq!(left_of_(res, "第 1 次调用"), 3);
-    assert_eq!(segm.least_count(), 5);
-    assert_eq!(input.stalls_left_, 0, "2 次可重试错误应被循环全部消化");
-    assert_eq!(input.calls_, 3, "第 1 次调用：2 次返回可重试错误 + 1 次真读");
-
-    // 第 2 次调用：`at_least(1)` 无上限 → 搬入剩余 3 字节；随后底层读到 EOF
-    // （Closing，可终止），因已满足下界 1 而正常结束。
-    let demand = Demand::at_least(1);
-    let res = TrBuffSegmMut::move_items_from_input_async(
-        &mut segm, &mut input, &demand,
-    )
-    .await;
-    assert_eq!(left_of_(res, "第 2 次调用"), 3);
-    assert_eq!(segm.least_count(), 2);
-    assert_eq!(input.pos_, 6, "文件已被读完");
+    // 第 1 次调用：读到 6 字节后设备给出 EOF；已搬入 6 个，故以 both 形式返回。
+    let res = TrSegmMut::move_items_from_input_async(&mut segm, &mut input).await;
     assert_eq!(
-        input.calls_, 5,
-        "第 2 次调用：1 次读到 3 字节 + 1 次探到 EOF"
+        res.as_ref().pick_left().copied(),
+        Option::Some(6),
+        "第 1 次调用应搬入 6 个"
     );
+    assert!(res.contains_right(), "EOF 应作为右侧错误与搬入量一起返回");
+    assert_eq!(segm.least_count(), 2);
+    assert_eq!(input.stalls_left_, 0, "2 次可重试错误应被循环全部消化");
+    assert_eq!(
+        input.calls_, 4,
+        "第 1 次调用：2 次重试 + 1 次读到 6 字节 + 1 次探到 EOF"
+    );
+    assert_eq!(input.pos_, 6, "文件已被读完");
+
+    // 第 2 次调用：剩余 2 个空位，但设备已在 EOF；不搬入数据，仅返回 Closing。
+    let res = TrSegmMut::move_items_from_input_async(&mut segm, &mut input).await;
+    assert!(res.pick_left().is_none(), "EOF 后不应再搬入数据");
+    assert_eq!(segm.least_count(), 2);
+    assert_eq!(input.calls_, 5, "第 2 次调用应再探一次 EOF");
     drop(segm);
 
     assert_eq!(read_init_(&storage, 6), b"ABCDEF".to_vec());
@@ -702,14 +698,25 @@ async fn exactly_n_meets_exactly_n_available_items() {
 // 边界：空需求（取值集合为空集）
 // ---------------------------------------------------------------------------
 
-/// 验证空需求（`less_than(0)`）在两个 provided method 上都"一个都不搬"。
-/// - 测试目标：`Demand::less_than(0)` 的取值集合是空集，其 `min()` / `max()` 都是
-///   `None`；聚合循环不能把这一对 `None` 按"至少 1 个、无上界"的缺省解释处理，否则会
-///   无视需求把段内数据全部搬走。
-/// - 测试手段：输出方向用 3 字节段配真实文件输出设备、输入方向用 3 个空位的段配内容
-///   `b"XYZ"` 的真实文件输入设备，两边都以 `less_than(0)` 调用对应的 provided method。
-/// - 判定标准：两次返回的搬移量都是 0；段剩余量不变（3 / 3）；两个设备一次都没被调用
-///   （`calls_ == 0`、`pos_ == 0`）；输出文件为空、输入文件未被读取；两侧回收量都为 0。
+/// 验证空需求（`less_than(0)`）在单步搬移方法上都"一个都不搬"。
+/// Verify that an empty demand (`less_than(0)`) moves nothing in the single-step
+/// move methods.
+///
+/// - 测试目标 / Goal：`Demand::less_than(0)` 的取值集合是空集，其 `min()` / `max()`
+///   都是 `None`；单步搬移不能把这一对 `None` 按"至少 1 个、无上界"的缺省解释处理，
+///   否则会无视需求把段内数据全部搬走。 / An empty demand's `min()` / `max()` are
+///   both `None`; the single-step move must not interpret this as "at least 1, no
+///   upper bound" and move the whole segment.
+/// - 测试手段 / Method：输出方向用 3 字节段配真实文件输出设备、输入方向用 3 个空位
+///   的段配内容 `b"XYZ"` 的真实文件输入设备，两边都以 `less_than(0)` 调用
+///   `move_items_to_output_async` / `move_items_from_input_async`（单步、带 demand）。
+///   / Use a 3-byte segment with a real file output and a 3-slot segment with a
+///   real 3-byte file input; call the single-step `move_items_to_output_async` /
+///   `move_items_from_input_async` with `less_than(0)`.
+/// - 判定标准 / Criteria：两次返回的搬移量都是 0；段剩余量不变（3 / 3）；两个设备
+///   一次都没被调用（`calls_ == 0`、`pos_ == 0`）；输出文件为空、输入文件未被读取；
+///   两侧回收量都为 0。 / Both calls return 0, the segments keep 3 items, neither
+///   device is touched, the output file is empty, and both reclaim amounts are 0.
 #[compio::test]
 async fn empty_demand_moves_nothing() {
     let demand = Demand::less_than(0);
@@ -720,7 +727,7 @@ async fn empty_demand_moves_nothing() {
         "空集的 min/max 都是 None，这正是必须显式判空的原因"
     );
 
-    // -- 输出方向：TrBuffSegmRef::move_items_into_output_async --
+    // -- 输出方向：SegmRef::move_items_to_output_async（单步） --
     let out_path = tmp_path_("empty_out");
     let file = File::create(&out_path).await.expect("创建输出文件");
     let mut output = FileOutput::new_(file, 0, usize::MAX);
@@ -731,10 +738,7 @@ async fn empty_demand_moves_nothing() {
         SegmReclaim::new(Pin::new(&mut out_consumed)),
     );
 
-    let res = TrBuffSegmRef::move_items_into_output_async(
-        &mut out_segm, &mut output, &demand,
-    )
-    .await;
+    let res = out_segm.move_items_to_output_async(&mut output, &demand).await;
     assert_eq!(left_of_(res, "空需求（输出方向）"), 0);
     assert_eq!(out_segm.least_count(), 3, "空需求不应消费段");
     assert_eq!(output.calls_, 0, "空需求不应触碰输出设备");
@@ -748,7 +752,7 @@ async fn empty_demand_moves_nothing() {
     assert_eq!(out_consumed, 0);
     std::fs::remove_file(&out_path).ok();
 
-    // -- 输入方向：TrBuffSegmMut::move_items_from_input_async --
+    // -- 输入方向：SegmMut::move_items_from_input_async（单步） --
     let in_path = tmp_path_("empty_in");
     std::fs::write(&in_path, b"XYZ").expect("写入测试夹具");
     let file = File::open(&in_path).await.expect("打开输入文件");
@@ -760,10 +764,7 @@ async fn empty_demand_moves_nothing() {
         SegmReclaim::new(Pin::new(&mut in_consumed)),
     );
 
-    let res = TrBuffSegmMut::move_items_from_input_async(
-        &mut in_segm, &mut input, &demand,
-    )
-    .await;
+    let res = in_segm.move_items_from_input_async(&mut input, &demand).await;
     assert_eq!(left_of_(res, "空需求（输入方向）"), 0);
     assert_eq!(in_segm.least_count(), 3, "空需求不应写入段");
     assert_eq!(input.calls_, 0, "空需求不应触碰输入设备");

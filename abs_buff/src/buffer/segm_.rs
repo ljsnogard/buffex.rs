@@ -147,7 +147,7 @@ where
     ///
     /// This function heavily relies on `as_segm_mut` and `as_segm_ref` to
     /// do the actual memory copying.
-    fn move_items_from<'f, TySource>(
+    fn move_items_from<'f>(
         &'f mut self,
         source: impl IntoSegmRef<'f, T>,
     ) -> usize {

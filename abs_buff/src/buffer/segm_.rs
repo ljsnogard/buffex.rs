@@ -121,7 +121,7 @@ pub trait TrSegmMut<'a, T>
 where
     Self: TrSegmView<Item = MaybeUninit<T>>,
 {
-    type Reclaimer<'f>: TrReclaim where Self: 'f;
+    type Reclaim<'f>: TrReclaim where Self: 'f;
     type TakeSegmMut<'f>: Try<Output: TrSegmMut<'f, T>> where Self: 'f;
 
     /// Take a slice starting from the beginning of the unconsumed part, length
@@ -137,7 +137,7 @@ where
     ///
     /// Moving items into the segment will effectively reducing the length of
     /// super segment.
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaimer<'f>>;
+    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>>;
 
     // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
     // Provided methods
@@ -707,7 +707,7 @@ impl<'a, T, R> TrSegmMut<'a, T> for SegmMut<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaimer<'f> = SegmReclaim<'f>
+    type Reclaim<'f> = SegmReclaim<'f>
     where
         Self: 'f;
 
@@ -725,7 +725,7 @@ where
     }
 
     #[inline]
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
         SegmMut::as_segm_mut(self)
     }
 }

@@ -237,14 +237,14 @@ impl<'a, T> TrSegmView for SliceSegmMut<'a, T> {
 }
 
 impl<'a, T> TrSegmMut<'a, T> for SliceSegmMut<'a, T> {
-    type Reclaimer<'f> = SegmReclaim<'f> where Self: 'f;
+    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
 
     type TakeSegmMut<'f> = Option<SegmMut<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
 
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
         let data = &mut self.target_[self.offset_..];
         let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
         SegmMut::new(data, reclaim)

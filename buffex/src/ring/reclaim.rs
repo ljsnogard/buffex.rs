@@ -371,7 +371,7 @@ impl<'a, T, R> TrSegmMut<'a, T> for ReclSliceMut<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaimer<'f> = ChildReclaim<'f> where Self: 'f;
+    type Reclaim<'f> = ChildReclaim<'f> where Self: 'f;
 
     type TakeSegmMut<'f>
         = Option<SegmMut<'f, T, ChildReclaim<'f>>>
@@ -380,7 +380,7 @@ where
         T: 'f;
 
     #[inline]
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
         ReclSliceMut::as_segm_mut(self)
     }
 

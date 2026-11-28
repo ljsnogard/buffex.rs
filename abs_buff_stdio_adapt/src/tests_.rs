@@ -41,7 +41,7 @@ use std::{
 
 use abs_buff::{
     Demand, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrProducerState},
+    buffer::{TrSegmMut, TrProducerState},
     x_deps::{abs_cancel, anylr::SomeOf},
 };
 use abs_buff_testkit::read_initialized;

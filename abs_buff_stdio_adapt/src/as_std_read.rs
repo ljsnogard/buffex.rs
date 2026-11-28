@@ -7,7 +7,7 @@ use std::{
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
     error::{ReadErrTag, TrTaggedError},
-    buffer::TrBuffSegmRef,
+    buffer::TrSegmRef,
     x_deps::abs_cancel
 };
 use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};

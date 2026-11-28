@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
 use buffex::{
     ring::{ConsumerError, ProducerError},
@@ -79,7 +79,7 @@ where
     T: TrBuffWrite<u8>
         + TrBuffTryWrite<u8, Err = ProducerError<usize>>
         + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
 {
     let mut off = 0usize;
     while off < payload.len() {
@@ -157,7 +157,7 @@ impl Staging {
         R: TrBuffRead<u8>
             + TrBuffTryRead<u8, Err = ConsumerError<usize>>
             + Unpin,
-        for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+        for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
     {
         let want = want.max(1);
         if self.buf_.len() < want {
@@ -207,7 +207,7 @@ where
     R: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
 {
     let mut got = 0u64;
     while got < want {
@@ -241,7 +241,7 @@ where
     R: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
     F: FnMut(&[u8]),
 {
     let mut got = 0u64;
@@ -271,7 +271,7 @@ where
     R: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
 {
     let mut buf: Vec<u8> = Vec::with_capacity(crate::proto::HEADER_LEN);
     let got = read_exact_into(rx, staging, crate::proto::HEADER_LEN as u64, &mut buf).await?;

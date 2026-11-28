@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncWriteExt, ReadBuf};
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
 use buffex::{ring::Ring, x_deps::abs_buff};
 use buffex_tokio_adapt::{
@@ -44,7 +44,7 @@ fn payload_(len: usize) -> Vec<u8> {
 async fn drain_read_<T>(rx: &mut T, want: usize) -> Vec<u8>
 where
     T: TrBuffRead<u8> + Unpin,
-    for<'s> T::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> T::SegmRef<'s>: TrSegmRef<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut got = Vec::with_capacity(want);
@@ -76,7 +76,7 @@ where
 async fn fill_write_<T>(tx: &mut T, payload: &[u8])
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut off = 0usize;

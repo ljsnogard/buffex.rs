@@ -117,7 +117,7 @@ use abs_art::{SPAWN_LOCAL, TrJoinHandle, TrLocalScope};
 use abs_art_smol::{JoinHandle, Runtime};
 use abs_buff::{
     Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmRef, TrProducerState},
+    buffer::{TrSegmRef, TrProducerState},
     error::{TaggedError, TrErrorWrapper, WriteErrTag},
     x_deps::{abs_cancel, anylr},
 };

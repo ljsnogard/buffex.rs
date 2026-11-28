@@ -36,7 +36,7 @@ use abs_buff::{
     Demand,
     buffer::{
         SegmMut, SegmReclaim, SegmRef,
-        TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView, TrReclaim,
+        TrSegmMut, TrSegmRef, TrSegmView, TrReclaim,
     }
 };
 
@@ -297,7 +297,7 @@ where
     /// - See `TrBuffSegmMut::move_items_from_buff`
     #[inline]
     pub fn move_items_from_buff(&mut self, src: &[MaybeUninit<T>]) -> usize {
-        TrBuffSegmMut::move_items_from_buff(self, src)
+        TrSegmMut::move_items_from_buff(self, src)
     }
 }
 
@@ -313,7 +313,7 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmView for ReclSliceMut<'a, T, R>
+impl<'a, T, R> TrSegmView for ReclSliceMut<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -347,7 +347,7 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmMut<'a, T> for ReclSliceMut<'a, T, R>
+impl<'a, T, R> TrSegmMut<'a, T> for ReclSliceMut<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -464,7 +464,7 @@ where
     ///
     /// - See [abs_buff::buffer::TrBuffSegmRef::move_items_to_buff]
     pub unsafe fn move_items_to_buff(&mut self, dst: &mut [MaybeUninit<T>]) -> usize {
-        TrBuffSegmRef::move_items_to_buff(self, dst)
+        TrSegmRef::move_items_to_buff(self, dst)
     }
 }
 
@@ -480,7 +480,7 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmView for ReclSliceRef<'a, T, R>
+impl<'a, T, R> TrSegmView for ReclSliceRef<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -514,11 +514,11 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmRef<'a, T> for ReclSliceRef<'a, T, R>
+impl<'a, T, R> TrSegmRef<'a, T> for ReclSliceRef<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaimer<'f> = ChildReclaim<'f> where Self: 'f;
+    type Reclaim<'f> = ChildReclaim<'f> where Self: 'f;
 
     type TakeSegmRef<'f>
         = Option<SegmRef<'f, T, ChildReclaim<'f>>>
@@ -527,7 +527,7 @@ where
         T: 'f;
 
     #[inline]
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
         ReclSliceRef::as_segm_ref(self)
     }
 

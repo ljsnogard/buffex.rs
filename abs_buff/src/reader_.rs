@@ -3,14 +3,12 @@ use anylr::SomeOf;
 
 use crate::{
     Demand,
-    buffer::TrBuffSegmRef,
+    buffer::TrSegmRef,
     error::{ReadErrTag, TrTaggedError},
 };
 
 pub trait TrBuffTryRead<T = u8> {
-    type SegmRef<'f>: TrBuffSegmRef<'f, T>
-    where
-        Self: 'f;
+    type SegmRef<'f>: TrSegmRef<'f, T> where Self: 'f;
 
     type Err: TrTaggedError<ReadErrTag>;
 
@@ -28,11 +26,15 @@ pub trait TrBuffRead<T = u8>
 where
     Self: TrBuffTryRead<T>,
 {
-    type ReadAsync<'f>: TrMayCancel<'f, MayCancelOutput = SomeOf<Self::SegmRef<'f>, Self::Err>>
+    type ReadAsync<'f>: TrMayCancel<'f, MayCancelOutput =
+        SomeOf<Self::SegmRef<'f>, Self::Err>>
     where
         Self: 'f;
 
     /// Emits borrowed segment which carries the buffered items. The amount of items
     /// can be specified by the parameter `demand`.
-    fn read_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::ReadAsync<'f>;
+    fn read_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> Self::ReadAsync<'f>;
 }

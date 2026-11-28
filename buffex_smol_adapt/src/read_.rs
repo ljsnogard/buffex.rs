@@ -70,7 +70,7 @@ use std::io;
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
-    buffer::{TrBuffSegmMut, TrConsumerState},
+    buffer::{TrSegmMut, TrConsumerState},
     error::{ReadErrTag, TaggedError, TrErrorWrapper},
     x_deps::{abs_cancel, anylr},
 };

@@ -17,7 +17,7 @@ use crate::{
     Demand, TrBuffFlush, TrBuffRead, TrBuffTryFlush, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
     buffer::{
         SegmMut, SegmReclaim, SegmRef,
-        TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView,
+        TrSegmMut, TrSegmRef, TrSegmView,
         TrConsumerState, TrProducerState,
     },
     error::{ReadErrTag, TrErrTag, TrTaggedError, WriteErrTag},
@@ -254,7 +254,7 @@ where
     }
 }
 
-impl<T, C> TrBuffSegmView for BorrowedReadSegm<'_, T, C>
+impl<T, C> TrSegmView for BorrowedReadSegm<'_, T, C>
 where
     C: Borrow<[T]> + TrReadAdvance,
 {
@@ -281,11 +281,11 @@ where
     }
 }
 
-impl<'a, T, C> TrBuffSegmRef<'a, T> for BorrowedReadSegm<'a, T, C>
+impl<'a, T, C> TrSegmRef<'a, T> for BorrowedReadSegm<'a, T, C>
 where
     C: Borrow<[T]> + TrReadAdvance,
 {
-    type Reclaimer<'f> = SegmReclaim<'f> where Self: 'f;
+    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
 
     type TakeSegmRef<'f> = Option<SegmRef<'f, T, SegmReclaim<'f>>>
         where Self: 'f;
@@ -299,7 +299,7 @@ where
     }
 
     #[inline]
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
         BorrowedReadSegm::as_segm_ref(self)
     }
 }
@@ -405,7 +405,7 @@ where
     }
 }
 
-impl<T, C> TrBuffSegmView for BorrowedWriteSegm<'_, T, C>
+impl<T, C> TrSegmView for BorrowedWriteSegm<'_, T, C>
 where
     C: BorrowMut<[T]> + TrWriteAdvance,
 {
@@ -432,7 +432,7 @@ where
     }
 }
 
-impl<'a, T, C> TrBuffSegmMut<'a, T> for BorrowedWriteSegm<'a, T, C>
+impl<'a, T, C> TrSegmMut<'a, T> for BorrowedWriteSegm<'a, T, C>
 where
     C: BorrowMut<[T]> + TrWriteAdvance,
 {

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use buffex_tokio_adapt::{
     BuffWrite, DefaultAllocConfig,
-    x_deps::abs_buff::{self, Demand, TrBuffWrite, buffer::TrBuffSegmMut},
+    x_deps::abs_buff::{self, Demand, TrBuffWrite, buffer::TrSegmMut},
 };
 use tokio::io::AsyncReadExt;
 
@@ -22,7 +22,7 @@ const K_FRAME: [u8; 16] = *b"INVITE-handshake";
 async fn submit_once_<T>(tx: &mut T)
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: abs_buff::buffer::TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: abs_buff::buffer::TrSegmMut<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let demand = Demand::at_least(1);

@@ -42,7 +42,7 @@ use compio::{io::AsyncWrite, runtime::JoinHandle};
 use abs_buff::{
     Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite,
     buffer::TrProducerState,
-    buffer::TrBuffSegmRef,
+    buffer::TrSegmRef,
     error::WriteErrTag,
     gen_may_cancel_future,
     x_deps::{abs_cancel, anylr},

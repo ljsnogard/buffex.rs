@@ -33,7 +33,7 @@ use std::{
 
 use abs_buff::{
     ReadySegm,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
     error::{ReadErrTag, WriteErrTag, TrTaggedError},
     io::{TrInput, TrOutput},
     x_deps::anylr::SomeOf,
@@ -45,7 +45,7 @@ use abs_buff::{
 /// 末端的环绕段），这里按顺序拼接校验，确保视图语义与内容都正确。
 fn assert_view_eq<T, S>(segm: &S, expect: &[T])
 where
-    S: TrBuffSegmView<Item = T>,
+    S: TrSegmView<Item = T>,
     T: Copy + PartialEq + Debug,
 {
     assert_eq!(segm.least_count(), expect.len(), "剩余数量必须等于期望数量");
@@ -69,14 +69,14 @@ pub fn test_move_items_to_segm<'seg, T, S, D>(
     expect: &[T],
 ) -> usize
 where
-    S: TrBuffSegmRef<'seg, T>,
-    D: TrBuffSegmMut<'seg, T>,
+    S: TrSegmRef<'seg, T>,
+    D: TrSegmMut<'seg, T>,
     T: Copy + PartialEq + Debug,
 {
     // 先验证源段的剩余内容；
     assert_view_eq(src, expect);
     // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）；
-    let moved = TrBuffSegmRef::move_items_to_segm(src, dst);
+    let moved = TrSegmRef::move_items_to_segm(src, dst);
     assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
     assert_eq!(src.least_count(), 0, "源段必须被全部消费");
     assert_eq!(
@@ -95,12 +95,12 @@ pub fn test_move_items_from_segm<'seg, T, S, D>(
     expect: &[T],
 ) -> usize
 where
-    S: TrBuffSegmRef<'seg, T>,
-    D: TrBuffSegmMut<'seg, T>,
+    S: TrSegmRef<'seg, T>,
+    D: TrSegmMut<'seg, T>,
     T: Copy + PartialEq + Debug,
 {
     assert_view_eq(src, expect);
-    let moved = TrBuffSegmMut::move_items_from_segm(dst, src);
+    let moved = TrSegmMut::move_items_from_segm(dst, src);
     assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
     assert_eq!(src.least_count(), 0, "源段必须被全部消费");
     assert_eq!(
@@ -125,7 +125,7 @@ pub unsafe fn test_move_items_to_buff<'seg, T, S>(
     expect: &[T],
 ) -> usize
 where
-    S: TrBuffSegmRef<'seg, T>,
+    S: TrSegmRef<'seg, T>,
     T: Copy + PartialEq + Debug,
 {
     assert_view_eq(src, expect);
@@ -160,7 +160,7 @@ pub unsafe fn test_move_items_from_buff<'seg, T, D>(
     expect: &[T],
 ) -> usize
 where
-    D: TrBuffSegmMut<'seg, T>,
+    D: TrSegmMut<'seg, T>,
     T: Copy + PartialEq + Debug,
 {
     assert!(src.len() >= expect.len(), "源缓冲必须足以容纳全部元素");

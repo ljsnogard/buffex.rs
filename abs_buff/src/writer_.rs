@@ -3,12 +3,12 @@ use anylr::SomeOf;
 
 use crate::{
     Demand,
-    buffer::TrBuffSegmMut,
+    buffer::TrSegmMut,
     error::{TrTaggedError, WriteErrTag},
 };
 
 pub trait TrBuffTryWrite<T = u8> {
-    type SegmMut<'f>: TrBuffSegmMut<'f, T> where Self: 'f;
+    type SegmMut<'f>: TrSegmMut<'f, T> where Self: 'f;
 
     type Err: TrTaggedError<WriteErrTag>;
 

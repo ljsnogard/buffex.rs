@@ -5,7 +5,7 @@ use gen_mcf2::gen_may_cancel_future;
 
 use crate::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView, TrConsumerState, TrProducerState},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView, TrConsumerState, TrProducerState},
     error::TrTaggedError,
 };
 

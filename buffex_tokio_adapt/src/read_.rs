@@ -59,7 +59,7 @@ use tokio::io::AsyncRead;
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
-    buffer::{TrBuffSegmMut, TrConsumerState},
+    buffer::{TrSegmMut, TrConsumerState},
     error::{ReadErrTag, TaggedError, TrErrorWrapper},
     x_deps::{anylr, abs_cancel},
 };

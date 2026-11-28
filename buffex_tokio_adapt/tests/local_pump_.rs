@@ -6,7 +6,7 @@
 
 use abs_art::{SPAWN_LOCAL, TrLocalScope};
 use abs_art_tokio::Runtime;
-use abs_buff::{Demand, TrBuffWrite, buffer::TrBuffSegmMut};
+use abs_buff::{Demand, TrBuffWrite, buffer::TrSegmMut};
 use buffex::x_deps::abs_buff;
 use buffex_tokio_adapt::{BuffWrite, DefaultAllocConfig};
 use tokio::io::{AsyncReadExt, duplex};
@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, duplex};
 async fn write_all_<T>(tx: &mut T, payload: &[u8])
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
 {
     let mut off = 0usize;
     while off < payload.len() {

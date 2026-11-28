@@ -2,7 +2,7 @@ use core::{
     borrow::BorrowMut,
     cmp,
     mem::MaybeUninit,
-    ops::{Deref, DerefMut, Try},
+    ops::Try,
     pin::Pin,
     ptr,
     slice,
@@ -14,14 +14,14 @@ use gen_mcf2::gen_may_cancel_future;
 
 use crate::{
     Demand,
-    buffer::{AsBuff, AsBuffMut, TrMaybeUninit},
+    convert::{IntoSegmMut, IntoSegmRef},
     error::TrTaggedError,
     io::{TrInput, TrOutput},
 };
 
 /// Represent a sequence of slices that are logically contiguous but physically
 /// they are divided
-pub trait TrBuffSegmView {
+pub trait TrSegmView {
     type SlicesIter<'f>: IntoIterator<Item = &'f [Self::Item]> where Self: 'f;
     type Item: Sized;
 
@@ -37,7 +37,8 @@ pub trait TrBuffSegmView {
     /// Iterate the unconsumed parts of the segment slice by slice.
     ///
     /// This is for viewing the content of the segment without actually
-    /// consuming the items in it.
+    /// consuming the items in it. DO NOT use it for data moving, the job
+    /// that the segment is designed for.
     fn iter_slices(&self) -> Self::SlicesIter<'_>;
 }
 
@@ -51,28 +52,14 @@ where
     fn reclaim(&mut self, amount: usize) -> usize;
 }
 
-impl<F> TrReclaim for F
-where
-    F: Fn(usize) -> usize + Send + Sync,
-{
-    fn reclaim(&mut self, amount: usize) -> usize {
-        let f = self;
-        f(amount)
-    }
-}
 
 /// A buffer that its data is organized with one or more slices
-pub trait TrBuffSegmRef<'a, T>
+pub trait TrSegmRef<'a, T>
 where
-    Self: TrBuffSegmView<Item = T>,
+    Self: TrSegmView<Item = T>,
 {
-    type Reclaimer<'f>: TrReclaim
-    where
-        Self: 'f;
-
-    type TakeSegmRef<'f>: Try<Output: TrBuffSegmRef<'f, T>>
-    where
-        Self: 'f;
+    type Reclaim<'f>: TrReclaim where Self: 'f;
+    type TakeSegmRef<'f>: Try<Output: TrSegmRef<'f, T>> where Self: 'f;
 
     /// Take a slice starting from the beginning of the unconsumed part, length
     /// suggested by the demand argument. Will reduce the length of actually
@@ -90,7 +77,7 @@ where
     ///
     /// Moving items out of the segment will effectively reducing the length of
     /// super segment.
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaimer<'f>>;
+    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>>;
 
     // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
     // Provided methods
@@ -102,16 +89,11 @@ where
     /// will no longer drop by this `SegmRef<T>`. And the return result of
     /// `least_count()`, either from this `SegmRef<T>` or from the target
     /// `SegmMut<T>` shall change.
-    fn move_items_to_segm<'f, TyTarget>(
+    fn move_items_to<'f>(
         &'f mut self,
-        target: &'f mut TyTarget,
-    ) -> usize
-    where
-        // 注意：trait 生命周期 `'a` 与借用生命周期 `'f` 解耦——若把约束写为
-        // `TrBuffSegmMut<'f, T>`，`'f` 会被绑定到目标段的生命周期，导致搬移后
-        // 段仍处于借用中、无法继续使用。
-        TyTarget: TrBuffSegmMut<'a, T>,
-    {
+        target: impl IntoSegmMut<'f, T>,
+    ) -> usize {
+        let mut target = target.into_segm_mut();
         let mut c = 0usize;
         while self.least_count() > 0 && target.least_count() > 0 {
             let mut src_segm = self.as_segm_ref();
@@ -121,57 +103,26 @@ where
         c
     }
 
-    /// 把本段剩余元素搬出到 `dst`（按两段顺序取出），并推进已消费量。
-    ///
-    /// ## Safety
-    ///
-    /// 搬移为位拷贝：被搬出的元素不再由本段 drop，调用方需保证 `T` 无需要
-    /// drop 的资源（或由 `dst` 负责）。
-    fn move_items_to_buff(
-        &mut self,
-        dst: &mut [MaybeUninit<T>],
-    ) -> usize {
-        let mut c = 0usize;
-        let size = dst.len();
-        while self.least_count() > 0 && c < size {
-            let mut segm = self.as_segm_ref();
-            let dst_buff = &mut dst[c..];
-            c += unsafe { segm.move_items_to_buff(dst_buff) };
-        }
-        c
-    }
-
-    #[inline]
-    fn move_items_to_as_buff<'f, B>(&'f mut self, dst: B) -> usize
-    where
-        B: Into<AsBuffMut<'f, T>>,
-        T: 'f,
-    {
-        let mut dst: AsBuffMut<'_, T> = dst.into();
-        self.move_items_to_buff(dst.deref_mut())
-    }
-
     #[inline]
     fn move_items_into_output_async<'f, TyOutput>(
         &'f mut self,
         output: &'f mut TyOutput,
-        demand: &'f Demand<usize>,
     ) -> SegmRefMoveItemsIntoOutputAsync<'a, 'f, 'f, Self, T, TyOutput>
     where
         TyOutput: TrOutput<T>,
         Self: Sized,
     {
-        SegmRefMoveItemsIntoOutputAsync::new(self, output, demand)
+        SegmRefMoveItemsIntoOutputAsync::new(self, output)
     }
 }
 
 /// A buffer that its data is organized with one or more slices mut.
-pub trait TrBuffSegmMut<'a, T>
+pub trait TrSegmMut<'a, T>
 where
-    Self: TrBuffSegmView<Item: TrMaybeUninit<Inner = T>>,
+    Self: TrSegmView<Item = MaybeUninit<T>>,
 {
     type Reclaimer<'f>: TrReclaim where Self: 'f;
-    type TakeSegmMut<'f>: Try<Output: TrBuffSegmMut<'f, T>> where Self: 'f;
+    type TakeSegmMut<'f>: Try<Output: TrSegmMut<'f, T>> where Self: 'f;
 
     /// Take a slice starting from the beginning of the unconsumed part, length
     /// suggested by the demand argument. Will reduce the length of actually
@@ -196,14 +147,11 @@ where
     ///
     /// This function heavily relies on `as_segm_mut` and `as_segm_ref` to
     /// do the actual memory copying.
-    fn move_items_from_segm<'f, TySource>(
+    fn move_items_from<'f, TySource>(
         &'f mut self,
-        source: &'f mut TySource,
-    ) -> usize
-    where
-        // 同 [`TrBuffSegmRef::move_items_to_segm`]：trait 生命周期与借用解耦。
-        TySource: TrBuffSegmRef<'a, T>,
-    {
+        source: impl IntoSegmRef<'f, T>,
+    ) -> usize {
+        let mut source = source.into_segm_ref();
         let mut c = 0usize;
         while self.least_count() > 0 && source.least_count() > 0 {
             let mut dst_segm = self.as_segm_mut();
@@ -213,46 +161,16 @@ where
         c
     }
 
-    /// 把 `src` 的元素搬进本段（按两段顺序填充），并推进已消费量。
-    ///
-    /// ## Safety
-    ///
-    /// 搬移为位拷贝：`src` 中被搬走的元素在搬移后不再被 drop，调用方需保证
-    /// `T` 无需要 drop 的资源（或自行处理 `src` 剩余元素）。
-    fn move_items_from_buff(
-        &mut self,
-        src: &[MaybeUninit<T>],
-    ) -> usize {
-        let mut c = 0usize;
-        while self.least_count() > 0 && c < src.len() {
-            let mut segm = self.as_segm_mut();
-            let src_buff = &src[c..];
-            c += unsafe { segm.move_items_from_buff(src_buff) };
-        }
-        c
-    }
-
-    #[inline]
-    fn move_items_from_as_buff<'f, B>(&'f mut self, src: B) -> usize
-    where
-        B: Into<AsBuff<'f, T>>,
-        T: 'f,
-    {
-        let src: AsBuff<'_, T> = src.into();
-        self.move_items_from_buff(src.deref())
-    }
-
     #[inline]
     fn move_items_from_input_async<'f, TyInput>(
         &'f mut self,
         input: &'f mut TyInput,
-        demand: &'f Demand<usize>,
     ) -> SegmMutMoveItemsFromInputAsync<'a, 'f, 'f, Self, T, TyInput>
     where
         TyInput: TrInput<T>,
         Self: Sized,
     {
-        SegmMutMoveItemsFromInputAsync::new(self, input, demand)
+        SegmMutMoveItemsFromInputAsync::new(self, input)
     }
 }
 
@@ -273,7 +191,7 @@ impl<'a> TrReclaim for SegmReclaim<'a> {
     fn reclaim(&mut self, amount: usize) -> usize {
         let p = self.0.as_mut();
         // This safe if the one who creates this `SegmReclaim` guarantees that,
-        // It is always created within a borrow mut context.
+        // it is always created within a borrow mut context.
         unsafe {
             let p = p.get_mut() as *mut usize;
             let c = &mut *p;
@@ -707,7 +625,7 @@ where
 // impl TrBuffSegmRef for SegmRef
 //-- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
-impl<'a, T, R> TrBuffSegmView for SegmRef<'a, T, R>
+impl<'a, T, R> TrSegmView for SegmRef<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -730,12 +648,11 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmRef<'a, T> for SegmRef<'a, T, R>
+impl<'a, T, R> TrSegmRef<'a, T> for SegmRef<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaimer<'f>
-        = SegmReclaim<'f>
+    type Reclaim<'f> = SegmReclaim<'f>
     where
         Self: 'f;
 
@@ -754,7 +671,7 @@ where
     }
 
     #[inline]
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
         SegmRef::as_segm_ref(self)
     }
 }
@@ -763,7 +680,7 @@ where
 // impl TrBuffSegmMut for SegmMut
 //-- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
-impl<'a, T, R> TrBuffSegmView for SegmMut<'a, T, R>
+impl<'a, T, R> TrSegmView for SegmMut<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -786,7 +703,7 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmMut<'a, T> for SegmMut<'a, T, R>
+impl<'a, T, R> TrSegmMut<'a, T> for SegmMut<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -931,12 +848,11 @@ where
 async fn segm_mut_move_items_from_input_async_<'a, 'f, TySegm, TyData, TyInput, TyTok>(
     segm: &'f mut TySegm,
     input: &'f mut TyInput,
-    demand: &'f Demand<usize>,
     cancel: TyTok,
 ) -> SomeOf<usize, <TyInput as TrInput<TyData>>::Err>
 where
     'a: 'f,
-    TySegm: TrBuffSegmMut<'a, TyData>,
+    TySegm: TrSegmMut<'a, TyData>,
     TyData: 'static,
     TyInput: TrInput<TyData>,
     TyTok: TrCancellationToken,
@@ -944,23 +860,17 @@ where
     // 空需求（`less_than(0)`）不允许任何数量：它的 `min()` / `max()` 都是 `None`，
     // 若按下面的 `unwrap_or` 缺省解释会变成"至少 1 个、无上界"并照常搬移。
     // 这里显式尊重"空集"语义，一个都不搬。
-    if demand.is_empty() {
+    if segm.is_empty() {
         return SomeOf::new_left(0usize);
     }
     let mut c = 0usize;
-    let min = demand.min().unwrap_or(1usize);
-    let max = demand.max().unwrap_or(usize::MAX);
     loop {
         if cancel.is_cancelled() || segm.is_empty() {
             break;
         }
-        let needed_demand = Demand::no_more_than(max - c);
-        let child_demand = Demand::no_more_than(segm.least_count());
-        let Option::Some(move_demand) = child_demand.compromise(&needed_demand) else {
-            unreachable!("A compromise should be reached")
-        };
-        let mv_res = segm
-            .as_segm_mut()
+        let mut child_segm = segm.as_segm_mut();
+        let move_demand = Demand::no_more_than(child_segm.least_count());
+        let mv_res = child_segm
             .move_items_from_input_async(input, &move_demand)
             .may_cancel_with(cancel.child_token())
             .await;
@@ -968,17 +878,14 @@ where
             assert!(*moved > 0 || mv_res.contains_right());
             c += moved;
         }
-        if c >= max {
-            break;
-        }
         let Option::Some(err) = mv_res.pick_right() else {
             continue
         };
         if err.err_tag().should_terminate() {
-            if c >= min {
-                break;
-            } else {
+            if c > 0 {
                 return SomeOf::new_both(c, err);
+            } else {
+                return SomeOf::new_right(err);
             }
         }
     }
@@ -989,34 +896,27 @@ where
 async fn segm_ref_move_items_into_output_async_<'a, 'f, TySegm, TyData, TyOutput, TyTok>(
     segm: &'f mut TySegm,
     output: &'f mut TyOutput,
-    demand: &'f Demand<usize>,
     cancel: TyTok,
 ) -> SomeOf<usize, <TyOutput as TrOutput<TyData>>::Err>
 where
     'a: 'f,
-    TySegm: TrBuffSegmRef<'a, TyData>,
+    TySegm: TrSegmRef<'a, TyData>,
     TyData: 'static,
     TyOutput: TrOutput<TyData>,
     TyTok: TrCancellationToken,
 {
     // 同 `segm_mut_move_items_from_input_async_`：空需求一个都不搬。
-    if demand.is_empty() {
+    if segm.is_empty() {
         return SomeOf::new_left(0usize);
     }
     let mut c = 0usize;
-    let min = demand.min().unwrap_or(1usize);
-    let max = demand.max().unwrap_or(usize::MAX);
     loop {
         if cancel.is_cancelled() || segm.is_empty() {
             break;
         }
-        let needed_demand = Demand::no_more_than(max - c);
-        let child_demand = Demand::no_more_than(segm.least_count());
-        let Option::Some(move_demand) = child_demand.compromise(&needed_demand) else {
-            unreachable!("A compromise should be reached")
-        };
-        let mv_res = segm
-            .as_segm_ref()
+        let mut child_segm = segm.as_segm_ref();
+        let move_demand = Demand::no_more_than(child_segm.least_count());
+        let mv_res = child_segm
             .move_items_to_output_async(output, &move_demand)
             .may_cancel_with(cancel.child_token())
             .await;
@@ -1024,17 +924,14 @@ where
             assert!(*moved > 0 || mv_res.contains_right());
             c += moved;
         }
-        if c >= max {
-            break;
-        }
         let Option::Some(err) = mv_res.pick_right() else {
             continue
         };
         if err.err_tag().should_terminate() {
-            if c >= min {
-                break;
-            } else {
+            if c > 0 {
                 return SomeOf::new_both(c, err);
+            } else {
+                return SomeOf::new_right(err);
             }
         }
     }

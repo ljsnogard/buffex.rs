@@ -25,7 +25,7 @@ use buffex::x_deps::abs_buff;
 
 use abs_buff::{
     Demand,
-    buffer::TrBuffSegmMut,
+    buffer::TrSegmMut,
 };
 use buffex_tokio_adapt::{BuffWrite, DefaultAllocConfig};
 

@@ -15,7 +15,7 @@ use std::{future::Future, time::Instant};
 
 use abs_buff::{
     TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef},
+    buffer::{TrSegmMut, TrSegmRef},
 };
 use buffex::{
     ring::{ConsumerError, ProducerError},
@@ -68,7 +68,7 @@ where
         + TrBuffTryWrite<u8, Err = ProducerError<usize>>
         + FinishWrite
         + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
 {
     let payload = pattern_buf(opts.chunk);
     let header = encode_header(opts.bytes);
@@ -124,7 +124,7 @@ where
     T: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> T::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> T::SegmRef<'s>: TrSegmRef<'s, u8>,
 {
     let mut staging = Staging::with_capacity(opts.chunk);
     let mut sum = RollingSum64::new();
@@ -189,11 +189,11 @@ where
         + TrBuffTryWrite<u8, Err = ProducerError<usize>>
         + FinishWrite
         + Unpin,
-    for<'s> TX::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> TX::SegmMut<'s>: TrSegmMut<'s, u8>,
     RX: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> RX::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> RX::SegmRef<'s>: TrSegmRef<'s, u8>,
 {
     let payload = pattern_buf(opts.chunk);
     let mut staging = Staging::with_capacity(opts.chunk);
@@ -270,12 +270,12 @@ where
     RX: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> RX::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> RX::SegmRef<'s>: TrSegmRef<'s, u8>,
     TX: TrBuffWrite<u8>
         + TrBuffTryWrite<u8, Err = ProducerError<usize>>
         + FinishWrite
         + Unpin,
-    for<'s> TX::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> TX::SegmMut<'s>: TrSegmMut<'s, u8>,
 {
     let mut staging = Staging::with_capacity(opts.chunk);
     let mut msg: Vec<u8> = Vec::with_capacity(opts.chunk);

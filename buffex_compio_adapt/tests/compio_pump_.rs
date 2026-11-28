@@ -25,7 +25,7 @@ use std::{
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
     error::{ReadErrTag, WriteErrTag},
     x_deps::abs_cancel::{CancelledToken, TrMayCancel},
 };
@@ -234,7 +234,7 @@ fn payload_(len: usize) -> Vec<u8> {
 async fn drain_read_<T>(rx: &mut T) -> (Vec<u8>, bool)
 where
     T: TrBuffRead<u8> + Unpin,
-    for<'s> T::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> T::SegmRef<'s>: TrSegmRef<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut got = Vec::new();
@@ -265,7 +265,7 @@ where
 async fn read_exact_or_less_<T>(rx: &mut T, want: usize) -> Vec<u8>
 where
     T: TrBuffRead<u8> + Unpin,
-    for<'s> T::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> T::SegmRef<'s>: TrSegmRef<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut got = Vec::with_capacity(want);
@@ -297,7 +297,7 @@ where
 async fn fill_write_<T>(tx: &mut T, payload: &[u8]) -> usize
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut off = 0usize;
@@ -841,7 +841,7 @@ fn segment_types_are_abs_buff_segments_() {
     {
         fn check_<'s, X: TrBuffTryRead<u8> + 's>()
         where
-            X::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+            X::SegmRef<'s>: TrSegmRef<'s, u8>,
         {
         }
         check_::<'static, BuffRead<R, C, S>>();
@@ -855,7 +855,7 @@ fn segment_types_are_abs_buff_segments_() {
     {
         fn check_<'s, X: TrBuffTryWrite<u8> + 's>()
         where
-            X::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+            X::SegmMut<'s>: TrSegmMut<'s, u8>,
         {
         }
         check_::<'static, BuffWrite<W, C, S>>();

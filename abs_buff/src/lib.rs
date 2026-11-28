@@ -1,6 +1,5 @@
 // to enable no hand-written poll
 #![feature(impl_trait_in_assoc_type)]
-#![feature(impl_restriction)]
 #![feature(unboxed_closures)]
 #![feature(try_trait_v2)]
 #![feature(min_specialization)]
@@ -14,6 +13,7 @@ extern crate std;
 pub use gen_mcf2::gen_may_cancel_future;
 
 pub mod buffer;
+pub mod convert;
 pub mod error;
 pub mod io;
 pub mod pipelining;

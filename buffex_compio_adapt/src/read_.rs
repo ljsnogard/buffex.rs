@@ -40,7 +40,7 @@ use compio::{io::AsyncRead, runtime::JoinHandle};
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
-    buffer::{TrBuffSegmMut, TrConsumerState},
+    buffer::{TrSegmMut, TrConsumerState},
     error::ReadErrTag,
     io::TrInput,
     x_deps::anylr::{self, SomeOf},

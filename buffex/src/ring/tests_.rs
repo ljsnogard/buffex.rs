@@ -54,7 +54,7 @@ use std::{
 
 use abs_buff::{
     Demand,
-    buffer::{TrBuffSegmMut, TrConsumerState, TrProducerState, TrReclaim},
+    buffer::{TrSegmMut, TrConsumerState, TrProducerState, TrReclaim},
     x_deps::abs_cancel::{CancelledToken, TrMayCancel, TrCancellationToken},
 };
 

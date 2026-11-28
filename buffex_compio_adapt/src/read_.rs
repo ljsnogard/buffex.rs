@@ -40,7 +40,7 @@ use compio::{io::AsyncRead, runtime::JoinHandle};
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
-    buffer::{TrSegmMut, TrConsumerState},
+    buffer::TrConsumerState,
     error::ReadErrTag,
     io::TrInput,
     x_deps::anylr::{self, SomeOf},
@@ -344,7 +344,7 @@ async fn read_pump_<R, C, S>(
                 // 消费端已关闭（适配器被 drop）：泵没有继续搬运的意义。
                 return;
             };
-            let moved = segm.move_items_from_as_buff(&staged[off..n]);
+            let moved = segm.move_items_from_buff(&staged[off..n]);
             // 段在这里 drop：按已写入量 advance_write，唤醒等待的读端。
             drop(segm);
             if moved == 0 {

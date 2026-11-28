@@ -26,13 +26,7 @@ async fn write_all(writer: &mut IrohWriter, data: &[u8]) {
         };
 
         let n = segm.least_count();
-        let staging: Vec<std::mem::MaybeUninit<u8>> = data[off..off + n]
-            .iter()
-            .map(|&b| std::mem::MaybeUninit::new(b))
-            .collect();
-        // SAFETY: moving plain `u8` bytes into the ring segment is a bitwise
-        // copy; the staging buffer owns nothing that needs dropping.
-        segm.move_items_from_buff(&staging);
+        segm.move_items_from(&data[off..off + n]);
         off += n;
         drop(segm);
     }
@@ -56,11 +50,7 @@ async fn read_exact(reader: &mut IrohReader, len: usize) -> Vec<u8> {
         let n = segm.least_count();
         let mut staging: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(n);
         staging.resize_with(n, std::mem::MaybeUninit::uninit);
-        // SAFETY: the ring segment contains plain `u8` bytes; moving them into
-        // the staging buffer is a bitwise copy.
-        unsafe {
-            segm.move_items_to_buff(&mut staging);
-        }
+        segm.move_items_to(&mut staging);
         out.extend(
             staging.into_iter().map(|m| unsafe { m.assume_init_read() }),
         );
@@ -179,10 +169,7 @@ async fn try_interface_moves_data_without_spawn() {
                 let mut staging: Vec<std::mem::MaybeUninit<u8>> =
                     Vec::with_capacity(n);
                 staging.resize_with(n, std::mem::MaybeUninit::uninit);
-                // SAFETY: u8 位拷贝。
-                unsafe {
-                    segm.move_items_to_buff(&mut staging);
-                }
+                segm.move_items_to(&mut staging);
                 got.extend(
                     staging
                         .into_iter()
@@ -208,13 +195,7 @@ async fn try_interface_moves_data_without_spawn() {
             .pick_left()
             {
                 let n = segm.least_count();
-                let staging: Vec<std::mem::MaybeUninit<u8>> = payload
-                    [off..off + n]
-                    .iter()
-                    .map(|&b| std::mem::MaybeUninit::new(b))
-                    .collect();
-                // SAFETY: u8 位拷贝。
-                segm.move_items_from_buff(&staging);
+                segm.move_items_from(&payload[off..off + n]);
                 off += n;
                 drop(segm);
             } else {
@@ -247,13 +228,7 @@ async fn try_interface_moves_data_without_spawn() {
             let demand = Demand::no_more_than(payload.len() - off);
             if let Some(mut segm) = writer.try_write(&demand).pick_left() {
                 let n = segm.least_count();
-                let staging: Vec<std::mem::MaybeUninit<u8>> = payload
-                    [off..off + n]
-                    .iter()
-                    .map(|&b| std::mem::MaybeUninit::new(b))
-                    .collect();
-                // SAFETY: u8 位拷贝。
-                segm.move_items_from_buff(&staging);
+                segm.move_items_from(&payload[off..off + n]);
                 off += n;
                 drop(segm);
             } else {
@@ -275,10 +250,7 @@ async fn try_interface_moves_data_without_spawn() {
                 let mut staging: Vec<std::mem::MaybeUninit<u8>> =
                     Vec::with_capacity(n);
                 staging.resize_with(n, std::mem::MaybeUninit::uninit);
-                // SAFETY: u8 位拷贝。
-                unsafe {
-                    segm.move_items_to_buff(&mut staging);
-                }
+                segm.move_items_to(&mut staging);
                 got.extend(
                     staging.into_iter().map(|m| unsafe { m.assume_init_read() }),
                 );
@@ -359,10 +331,7 @@ async fn try_write_shutdown_flushes_all_buffered_data() {
                 let mut staging: Vec<std::mem::MaybeUninit<u8>> =
                     Vec::with_capacity(n);
                 staging.resize_with(n, std::mem::MaybeUninit::uninit);
-                // SAFETY: u8 位拷贝。
-                unsafe {
-                    segm.move_items_to_buff(&mut staging);
-                }
+                segm.move_items_to(&mut staging);
                 got.extend(
                     staging.into_iter().map(|m| unsafe { m.assume_init_read() }),
                 );
@@ -399,12 +368,7 @@ async fn try_write_shutdown_flushes_all_buffered_data() {
             let demand = Demand::no_more_than(payload.len() - off);
             if let Some(mut segm) = writer.try_write(&demand).pick_left() {
                 let n = segm.least_count();
-                let staging: Vec<std::mem::MaybeUninit<u8>> = payload
-                    [off..off + n]
-                    .iter()
-                    .map(|&b| std::mem::MaybeUninit::new(b))
-                    .collect();
-                segm.move_items_from_buff(&staging);
+                segm.move_items_from(&payload[off..off + n]);
                 off += n;
                 drop(segm);
             } else {

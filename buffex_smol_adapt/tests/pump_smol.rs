@@ -75,14 +75,8 @@ fn write_side_flush_delivers_bytes_() {
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("环是空的，应当借到写段");
-        let src = [
-            MaybeUninit::new(1u8),
-            MaybeUninit::new(2u8),
-            MaybeUninit::new(3u8),
-            MaybeUninit::new(4u8),
-            MaybeUninit::new(5u8),
-        ];
-        let moved = segm.move_items_from_buff(&src);
+        let src = [1u8, 2u8, 3u8, 4u8, 5u8];
+        let moved = segm.move_items_from(&src);
         assert_eq!(moved, 5usize, "应把 5 个字节搬进写段");
         // 段在这里 drop：按已写入量 advance_write，下一轮 pump 才看得到它。
         drop(segm);
@@ -122,9 +116,7 @@ fn read_side_yields_bytes_then_closing_() {
         let some = rx.read_async(&demand).await;
         let mut segm = some.pick_left().expect("设备里应有 3 个字节");
         let mut window = [MaybeUninit::<u8>::uninit(); 8];
-        // SAFETY: `u8` 不需要 drop，`move_items_to_buff` 的安全契约自动满足；
-        // `window` 与段没有任何借用关系。
-        let moved = unsafe { segm.move_items_to_buff(&mut window) };
+        let moved = segm.move_items_to(&mut window);
         assert_eq!(moved, 3usize, "应搬出 3 个字节");
         drop(segm);
         // SAFETY: 上面已确认前 3 个字节被初始化。
@@ -162,9 +154,8 @@ fn uds_roundtrip_between_two_adapters_() {
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("环是空的，应当借到写段");
-        let src: Vec<MaybeUninit<u8>> = payload.iter().copied().map(MaybeUninit::new).collect();
         assert_eq!(
-            segm.move_items_from_buff(&src),
+            segm.move_items_from(&payload),
             payload.len(),
             "应把全部载荷搬进写段"
         );
@@ -174,8 +165,7 @@ fn uds_roundtrip_between_two_adapters_() {
         let some = rx.read_async(&demand).await;
         let mut segm = some.pick_left().expect("对端已写入 8 个字节");
         let mut window = [MaybeUninit::<u8>::uninit(); 8];
-        // SAFETY: 同 `read_side_yields_bytes_then_closing_`。
-        let moved = unsafe { segm.move_items_to_buff(&mut window) };
+        let moved = segm.move_items_to(&mut window);
         assert_eq!(moved, payload.len(), "应搬出全部载荷");
         drop(segm);
         // SAFETY: 上面已确认前 8 个字节被初始化。

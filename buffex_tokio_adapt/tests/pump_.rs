@@ -61,8 +61,8 @@ where
         if staging.len() < now {
             staging.resize(now, MaybeUninit::uninit());
         }
-        let moved = segm.move_items_to_buff(&mut staging[..now]);
-        // SAFETY: `move_items_to_buff` 已初始化前 `moved` 个元素，且
+        let moved = segm.move_items_to(&mut staging[..now]);
+        // SAFETY: `move_items_to` 已初始化前 `moved` 个元素，且
         // `MaybeUninit<u8>` 与 `u8` 同布局、`u8` 无无效位模式。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };
@@ -84,7 +84,7 @@ where
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("应能借出写段");
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0, "借出的写段不应为空");
         off += moved;
         drop(segm); // 提交：进入环，等待泵搬给设备
@@ -197,10 +197,8 @@ async fn buff_read_synthesises_closing_on_device_eof_() {
             Option::None => break true,
         };
         let now = segm.least_count().min(staging.len());
-        let moved = unsafe {
-            // SAFETY: `T = u8` 无析构资源；`staging` 与环段无别名。
-            segm.move_items_to_buff(&mut staging[..now])
-        };
+        // `T = u8` 无析构资源；`staging` 与环段无别名。
+        let moved = segm.move_items_to(&mut staging[..now]);
         // SAFETY: 同上，前 `moved` 个元素已初始化。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };
@@ -388,7 +386,7 @@ async fn allocator_config_applies_per_allocation_site_() {
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("应能借出写段");
-        let n = segm.move_items_from_buff(&[MaybeUninit::new(1u8)][..]);
+        let n = segm.move_items_from(&[1u8][..]);
         assert_eq!(n, 1, "应写入 1 字节");
     }
     drain_write_(&mut tx).await;
@@ -482,8 +480,8 @@ async fn buff_read_survives_short_reads_() {
             Option::None => break true,
         };
         let now = segm.least_count().min(staging.len());
-        // SAFETY: `T = u8` 无析构资源；`staging` 与环段无别名。
-        let moved = unsafe { segm.move_items_to_buff(&mut staging[..now]) };
+        // `T = u8` 无析构资源；`staging` 与环段无别名。
+        let moved = segm.move_items_to(&mut staging[..now]);
         // SAFETY: 前 `moved` 个元素已初始化。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };

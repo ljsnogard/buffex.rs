@@ -31,7 +31,7 @@ where
         .await
         .pick_left()
         .expect("应当能借出写段");
-    let moved = segm.move_items_from_as_buff(&K_FRAME);
+    let moved = segm.move_items_from(&K_FRAME[..]);
     assert_eq!(moved, K_FRAME.len(), "一帧应当一次填完");
     drop(segm); // 提交：进入环，等「环 → 设备」的搬运者
 }

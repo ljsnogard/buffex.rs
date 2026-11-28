@@ -1,6 +1,6 @@
 # `abs_buff-testkit`
 
-`abs_buff` 的共享测试支撑：给实现/测试 `TrBuffSegmRef` / `TrBuffSegmMut`
+`abs_buff` 的共享测试支撑：给实现/测试 `TrSegmRef` / `TrSegmMut`
 （以及 `TrInput` / `TrOutput`）的 crate 复用，避免每个消费方各抄一份设备与断言
 函数，进而出现「副本随着 trait 演进而漂移」的问题。
 

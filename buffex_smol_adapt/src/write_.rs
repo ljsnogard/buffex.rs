@@ -76,9 +76,10 @@
 //! # 零拷贝：段直连设备
 //!
 //! 搬运**不经中转缓冲**：借到环的读段后，直接把段交给
-//! `move_items_into_output_async(&mut output, &demand)`（`output` 是 [`WriteAsOutput`]
-//! 包的设备）。设备收下多少，段的 offset 就推进多少，drop 时按该量 `advance_read`
-//! 释放环空间。
+//! `move_items_into_output_async(&mut output)`（`output` 是 [`WriteAsOutput`]
+//! 包的设备）。该方法不带 `Demand`，会循环把段内剩余元素交给设备直到段空或出现
+//! 终止错误；设备收下多少，段的 offset 就推进多少，drop 时按该量
+//! `advance_read` 释放环空间。
 //!
 //! 这条路径依赖「部分搬运是逐段提交的」：内部每次设备写完成才计入已搬量并推进 offset，
 //! 因此「设备只收下一部分」不会丢字节——没写完的部分仍在段里，下一次继续。真正可能
@@ -448,7 +449,7 @@ where
         };
         let moved = {
             let mut output = WriteAsOutput::new(&mut *dev_);
-            segm.move_items_into_output_async(&mut output, &demand)
+            segm.move_items_into_output_async(&mut output)
                 .may_cancel_with(cancel.child_token())
                 .await
         };
@@ -564,7 +565,7 @@ where
         // 唤醒。「设备只收下一部分」不会丢字节——没写完的部分仍留在段里。
         let moved = {
             let mut output = WriteAsOutput::new(&mut dev);
-            segm.move_items_into_output_async(&mut output, &Demand::at_least(1))
+            segm.move_items_into_output_async(&mut output)
                 .await
         };
         drop(segm);

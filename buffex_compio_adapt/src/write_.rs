@@ -415,7 +415,7 @@ async fn write_pump_<W, C, S>(
         // 注意：段要握到设备写完为止——`move_items_into_output_async` 只推进段内偏移，
         // 真正的 `advance_read` 发生在 `drop(segm)`，`flush_async` 的判据依赖这一点。
         let moved = segm
-            .move_items_into_output_async(&mut output, &Demand::at_least(1))
+            .move_items_into_output_async(&mut output)
             .await;
         drop(segm);
         match moved.into_inner() {

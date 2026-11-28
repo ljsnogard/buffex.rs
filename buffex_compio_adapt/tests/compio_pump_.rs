@@ -250,8 +250,8 @@ where
         if staging.len() < now {
             staging.resize(now, MaybeUninit::uninit());
         }
-        let moved = segm.move_items_to_buff(&mut staging[..now]);
-        // SAFETY: `move_items_to_buff` 已初始化前 `moved` 个元素，且 `MaybeUninit<u8>`
+        let moved = segm.move_items_to(&mut staging[..now]);
+        // SAFETY: `move_items_to` 已初始化前 `moved` 个元素，且 `MaybeUninit<u8>`
         // 与 `u8` 同布局、`u8` 无无效位模式。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };
@@ -281,7 +281,7 @@ where
         if staging.len() < now {
             staging.resize(now, MaybeUninit::uninit());
         }
-        let moved = segm.move_items_to_buff(&mut staging[..now]);
+        let moved = segm.move_items_to(&mut staging[..now]);
         // SAFETY: 同 `drain_read_`。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };
@@ -308,7 +308,7 @@ where
             Option::Some(segm) => segm,
             Option::None => break, // 已关闭：剩下的写不进去了
         };
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0, "借出的写段不应为空");
         off += moved;
         drop(segm); // 提交：进入环，等待泵搬给设备

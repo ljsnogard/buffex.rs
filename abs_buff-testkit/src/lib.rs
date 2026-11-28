@@ -5,9 +5,9 @@
 //! * [`TestErr`]：只作为 `TrInput` / `TrOutput` 的 `Err` 出现的错误类型；
 //! * [`TestInput`] / [`TestOutput`]：把数据与读写位置放在 `Arc` 里，因此
 //!   **设备被缓冲（或别的所有者）拿走之后，测试仍能观察进度**；
-//! * [`test_move_items_to_segm`] / [`test_move_items_from_segm`]：针对
-//!   `TrBuffSegmRef` / `TrBuffSegmMut` 的 `move_items_*` **trait 默认实现**
-//!   的泛型断言函数；
+//! * [`test_move_items_to`] / [`test_move_items_from`]：针对
+//!   `TrSegmRef` / `TrSegmMut` 的 `move_items_*` **trait 默认实现**的泛型
+//!   断言函数；
 //! * [`read_initialized`]：把 `MaybeUninit` 缓冲里已初始化的元素读出来。
 //!
 //! 本 crate 只用于测试，因此直接依赖 `std`（`Arc` / `Mutex` / `Vec`）。
@@ -59,11 +59,14 @@ where
     assert_eq!(off, expect.len(), "各物理段拼接后必须恰好覆盖期望内容");
 }
 
-/// 泛型测试：`TrBuffSegmRef::move_items_to_segm` 的 trait 默认实现。
+/// 泛型测试：`TrSegmRef::move_items_to` 的 trait 默认实现。
 ///
 /// 把 `src` 的全部剩余元素搬进 `dst`，校验搬移数量、两侧消费量与源内容；
 /// `dst` 的内容由调用方在底层存储上校验。
-pub fn test_move_items_to_segm<'seg, T, S, D>(
+///
+/// 这里把 `dst` 借出的整段（`as_segm_mut`）作为目标传入，因此调用返回后
+/// `dst` 已经按子段 drop 时回收的消费量推进。
+pub fn test_move_items_to<'seg, T, S, D>(
     src: &mut S,
     dst: &mut D,
     expect: &[T],
@@ -75,8 +78,8 @@ where
 {
     // 先验证源段的剩余内容；
     assert_view_eq(src, expect);
-    // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）；
-    let moved = TrSegmRef::move_items_to_segm(src, dst);
+    // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）。
+    let moved = src.move_items_to(dst.as_segm_mut());
     assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
     assert_eq!(src.least_count(), 0, "源段必须被全部消费");
     assert_eq!(
@@ -87,9 +90,12 @@ where
     moved
 }
 
-/// 泛型测试：`TrBuffSegmMut::move_items_from_segm` 的 trait 默认实现
-/// （`move_items_to_segm` 的镜像，从目标段一侧发起）。
-pub fn test_move_items_from_segm<'seg, T, S, D>(
+/// 泛型测试：`TrSegmMut::move_items_from` 的 trait 默认实现
+/// （`test_move_items_to` 的镜像，从目标段一侧发起）。
+///
+/// 这里把 `src` 借出的整段（`as_segm_ref`）作为源传入，因此调用返回后
+/// `src` 已经按子段 drop 时回收的消费量推进。
+pub fn test_move_items_from<'seg, T, S, D>(
     src: &mut S,
     dst: &mut D,
     expect: &[T],
@@ -100,77 +106,9 @@ where
     T: Copy + PartialEq + Debug,
 {
     assert_view_eq(src, expect);
-    let moved = TrSegmMut::move_items_from_segm(dst, src);
+    let moved = dst.move_items_from(src.as_segm_ref());
     assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
     assert_eq!(src.least_count(), 0, "源段必须被全部消费");
-    assert_eq!(
-        dst.least_count(),
-        0,
-        "目标段必须被全部填充（其容量需恰好为 expect.len()）"
-    );
-    moved
-}
-
-/// 泛型测试：`TrBuffSegmRef::move_items_to_buff` 的 trait 默认实现。
-///
-/// 把 `src` 的全部剩余元素搬进 `dst` 缓冲，内容直接在缓冲上校验。
-///
-/// ## Safety
-///
-/// 与 `move_items_to_buff` 相同：被搬移的元素按位拷贝、不再由段 drop；
-/// 调用方需保证 `T` 无需要 drop 的资源。
-pub unsafe fn test_move_items_to_buff<'seg, T, S>(
-    src: &mut S,
-    dst: &mut [MaybeUninit<T>],
-    expect: &[T],
-) -> usize
-where
-    S: TrSegmRef<'seg, T>,
-    T: Copy + PartialEq + Debug,
-{
-    assert_view_eq(src, expect);
-    assert!(dst.len() >= expect.len(), "目标缓冲必须足以容纳全部元素");
-    // SAFETY: 测试数据为无需 drop 的简单类型（调用方保证）；
-    let moved = src.move_items_to_buff(dst);
-    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
-    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
-    for (i, m) in dst[..moved].iter().enumerate() {
-        assert_eq!(
-            unsafe { m.assume_init_read() },
-            expect[i],
-            "第 {} 个元素",
-            i
-        );
-    }
-    moved
-}
-
-/// 泛型测试：`TrBuffSegmMut::move_items_from_buff` 的 trait 默认实现。
-///
-/// 先用 `expect` 填充 `src` 缓冲，再整体搬进 `dst` 段；`dst` 的内容由调用方
-/// 在底层存储上校验。
-///
-/// ## Safety
-///
-/// 与 `move_items_from_buff` 相同：`src` 中被搬走的元素按位拷贝、不再被 drop；
-/// 调用方需保证 `T` 无需要 drop 的资源。
-pub unsafe fn test_move_items_from_buff<'seg, T, D>(
-    dst: &mut D,
-    src: &mut [MaybeUninit<T>],
-    expect: &[T],
-) -> usize
-where
-    D: TrSegmMut<'seg, T>,
-    T: Copy + PartialEq + Debug,
-{
-    assert!(src.len() >= expect.len(), "源缓冲必须足以容纳全部元素");
-    // 填充源缓冲；
-    for (i, m) in src[..expect.len()].iter_mut().enumerate() {
-        *m = MaybeUninit::new(expect[i]);
-    }
-    // SAFETY: 测试数据为无需 drop 的简单类型（调用方保证）；
-    let moved = dst.move_items_from_buff(src);
-    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
     assert_eq!(
         dst.least_count(),
         0,

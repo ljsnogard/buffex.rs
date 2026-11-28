@@ -52,7 +52,7 @@ pub type StreamInputErr = TaggedError<io::Error, ReadErrTag>;
 /// 读端借出的段类型（内层环的读段）。
 ///
 /// 段只在**消费推进**时提交：`iter_slices` 只是窥视，
-/// `move_items_to_buff` / `move_items_into_output_async` 搬出多少才消费多少。
+/// `move_items_to` / `move_items_into_output_async` 搬出多少才消费多少。
 pub type IrohReaderSegmRef<'f> = RingSegmRef<'f, RingBufOf<DefaultAllocConfig>, u8>;
 
 /// 读端 [`TrBuffRead::read_async`] 的返回类型。

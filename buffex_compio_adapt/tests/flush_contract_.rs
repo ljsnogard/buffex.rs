@@ -90,7 +90,7 @@ where
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("应当能借出写段");
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0usize, "借出的写段不应为空");
         off += moved;
         drop(segm); // 提交进环

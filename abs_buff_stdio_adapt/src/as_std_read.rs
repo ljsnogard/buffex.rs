@@ -18,7 +18,7 @@ use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
 /// Each `read` call drains as much data as the source currently offers: the
 /// borrowed segment's buffer *is* the source's own memory, and the data is
 /// moved straight into the caller's `buf` through the segment's move
-/// primitive (`SegmRef::move_items_to_buff`), which advances the segment's
+/// primitive (`TrSegmRef::move_items_to`), which advances the segment's
 /// offset — so the source commits exactly the moved amount when the segment
 /// drops (the `abs_buff` per-piece reclaim granularity). Nothing is copied
 /// through an intermediate buffer.
@@ -91,12 +91,9 @@ where
                         buf_len - c,
                     )
                 };
-                // SAFETY: the items being moved are plain `u8` (no drop
-                // needs), and `dst` is exclusively borrowed for the whole
-                // move. Moving advances the child's offset, the child's drop
-                // advances the parent's offset, and the source commits the
-                // moved amount when the parent drops.
-                let moved = unsafe { child.move_items_to_buff(dst) };
+                // `dst` 被独占借用整个搬移过程；搬移推进 child 的 offset，
+                // child drop 时推进父段 offset，父段 drop 时提交搬移量。
+                let moved = child.move_items_to(dst);
                 debug_assert!(moved <= buf_len - c);
                 c += moved;
                 if moved == 0 {

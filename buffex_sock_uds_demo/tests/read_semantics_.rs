@@ -116,7 +116,7 @@ async fn tokio_read_delivers_partial_segment_() {
 /// - 测试目标：确认「同步推一轮」与「异步等环段填满」的差别——这是调用方在
 ///   需要低延迟小消息时的可用出路。
 /// - 测试手段：环容量 64 KiB，对端写入 4 KiB 且保持连接；等 200 ms 后调用
-///   `try_read` 并用 `move_items_to_buff` 搬出。
+///   `try_read` 并用 `move_items_to` 搬出。
 /// - 判断：搬出的字节数恰为 4096。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_try_read_delivers_partial_segment_() {
@@ -135,7 +135,7 @@ async fn tokio_try_read_delivers_partial_segment_() {
         let now = segm.least_count();
         let mut buf = vec![core::mem::MaybeUninit::uninit(); now];
         // SAFETY: `T = u8` 无析构资源，`buf` 与环段无别名。
-        let moved = unsafe { segm.move_items_to_buff(&mut buf) };
+        let moved = segm.move_items_to(&mut buf);
         got += moved;
     }
     assert_eq!(got, 4096, "try_read 应当能把已搬入环的部分数据交出来");

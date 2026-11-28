@@ -27,7 +27,9 @@
 //! # 零拷贝：段直连设备
 //!
 //! 搬运**不经中转缓冲**：借到环的写段后，直接把段交给
-//! `move_items_from_input_async(&mut input, &demand)`（`input` 是 [`EofInput`] 包装的设备）。
+//! `move_items_from_input_async(&mut input)`（`input` 是 [`EofInput`] 包装的设备）。
+//! 该方法不带 `Demand`，会循环填满当前段；需要限定数量的场合改用带 `Demand`
+//! 的单步方法（如 `SegmMut::move_items_from_input_async`）。
 //!
 //! 这里有一个契约细节：`abs_buff` 的输入搬移**不允许**「返回 0 个且无错误」（内层会
 //! `assert!(cc > 0 || x.contains_right())`，提交 `e4092c8`——那正是它过去死循环的输入），
@@ -49,8 +51,8 @@
 //! # 消费语义
 //!
 //! 本适配器把环自己的读段原样借给调用方，因此沿用 `buffex` 的语义：
-//! [`iter_slices`](abs_buff::buffer::TrBuffSegmView::iter_slices) 只是**窥视**，只有
-//! `move_items_to_buff` / `move_items_into_output_async` 会推进消费，段 drop 时按已
+//! [`iter_slices`](abs_buff::buffer::TrSegmView::iter_slices) 只是**窥视**，只有
+//! `move_items_to` / `move_items_into_output_async` 会推进消费，段 drop 时按已
 //! 搬出量提交（`advance_read`）。
 
 use core::{borrow::Borrow, io};
@@ -257,10 +259,9 @@ where
                 return moved_any;
             }
             {
-                let move_demand = Demand::no_more_than(before);
                 let mut input = ReadAsInput::new(&mut self.core_.dev_);
                 let mut moved_fut = core::pin::pin!(core::future::IntoFuture::into_future(
-                    segm.move_items_from_input_async(&mut input, &move_demand),
+                    segm.move_items_from_input_async(&mut input),
                 ));
                 core::future::poll_fn(|cx| {
                     let _ = core::future::Future::poll(moved_fut.as_mut(), cx);
@@ -302,7 +303,12 @@ where
         let one = Demand::exactly(1usize);
         let moved = {
             let mut input = ReadAsInput::new(&mut self.core_.dev_);
-            segm.move_items_from_input_async(&mut input, &one)
+            // `wait_input_` 只需要 1 个字节来解除 park，不能用会填满整段的
+            // provided method；这里借一个覆盖整段的子段，改用带 `Demand` 的
+            // 单步方法。
+            let mut child = segm.as_segm_mut();
+            child
+                .move_items_from_input_async(&mut input, &one)
                 .may_cancel_with(cancel.child_token())
                 .await
         };

@@ -150,6 +150,8 @@ impl TrConsumerState for IrohReader {
     }
 }
 
+abs_buff::impl_into_buff_read!(IrohReader);
+
 impl TrBuffTryRead<u8> for IrohReader {
     type SegmRef<'f>
         = IrohReaderSegmRef<'f>

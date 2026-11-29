@@ -336,69 +336,27 @@ where
 // 切片 → 缓冲设备的转换
 // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
-impl<'a, T> IntoBuffTryRead<T> for SliceBuffRead<'a, T>
-where
-    T: Copy,
-{
-    type IntoBuff = Self;
+// 切片包装设备自身的「自反」转换由宏生成，避免手写模板代码。`TrBuffTryRead`
+// 等 trait 要求实现者同时满足同名的 `IntoBuff*` super trait，因此这里用宏
+// 一次性补齐 `IntoBuffTryRead` + `IntoBuffRead`（写/刷新同理）。
+crate::impl_into_buff_read!(['a, T] SliceBuffRead<'a, T>, T where T: Copy);
+crate::impl_into_buff_write!(['a, T] SliceBuffWrite<'a, T>, T where T: Copy);
+crate::impl_into_buff_flush!(['a, T] SliceBuffWrite<'a, T>, T where T: Copy);
+
+// `&str` 是只读的字节来源：按 UTF-8 字节借出连续段。
+impl<'a> IntoBuffTryRead<u8> for &'a str {
+    type IntoBuff = SliceBuffRead<'a, u8>;
 
     fn into_buff_try_read(self) -> Self::IntoBuff {
-        self
+        SliceBuffRead::new(self.as_bytes())
     }
 }
 
-impl<'a, T> IntoBuffRead<T> for SliceBuffRead<'a, T>
-where
-    T: Copy,
-{
-    type IntoBuff = Self;
+impl<'a> IntoBuffRead<u8> for &'a str {
+    type IntoBuff = SliceBuffRead<'a, u8>;
 
     fn into_buff_read(self) -> Self::IntoBuff {
-        self
-    }
-}
-
-impl<'a, T> IntoBuffTryWrite<T> for SliceBuffWrite<'a, T>
-where
-    T: Copy,
-{
-    type IntoBuff = Self;
-
-    fn into_buff_try_write(self) -> Self::IntoBuff {
-        self
-    }
-}
-
-impl<'a, T> IntoBuffWrite<T> for SliceBuffWrite<'a, T>
-where
-    T: Copy,
-{
-    type IntoBuff = Self;
-
-    fn into_buff_write(self) -> Self::IntoBuff {
-        self
-    }
-}
-
-impl<'a, T> IntoBuffTryFlush<T> for SliceBuffWrite<'a, T>
-where
-    T: Copy,
-{
-    type IntoBuff = Self;
-
-    fn into_buff_try_flush(self) -> Self::IntoBuff {
-        self
-    }
-}
-
-impl<'a, T> IntoBuffFlush<T> for SliceBuffWrite<'a, T>
-where
-    T: Copy,
-{
-    type IntoBuff = Self;
-
-    fn into_buff_flush(self) -> Self::IntoBuff {
-        self
+        SliceBuffRead::new(self.as_bytes())
     }
 }
 
@@ -974,6 +932,68 @@ mod tests_ {
         let flushable: &mut [u8] = &mut other;
         let mut flushable = flushable.into_buff_flush();
         flushable.try_flush().expect("切片写端应可 flush");
+    }
+
+    /// 验证 `impl IntoBuffRead<u8>` 参数位同时接受 `&str`、`&[u8]` 与设备。
+    /// Verify that an `impl IntoBuffRead<u8>` parameter accepts `&str`, `&[u8]`
+    /// and devices at the same time.
+    ///
+    /// - 测试目标 / Goal：设备与切片/字符串来源都能作为同一个泛型参数传入。
+    ///   / Devices and slice/string sources can be passed to the same generic
+    ///   parameter.
+    /// - 测试手段 / Method：定义 `remaining(r: impl IntoBuffRead<u8>)` 并分别传入
+    ///   `"ab"`、`&[u8]` 与 `SliceBuffRead`。 / Define
+    ///   `remaining(r: impl IntoBuffRead<u8>)` and pass `"ab"`, `&[u8]` and
+    ///   `SliceBuffRead` to it.
+    /// - 判定标准 / Criteria：三者剩余的字节数分别为 2、3、4。
+    ///   / The remaining byte counts are 2, 3 and 4 respectively.
+    #[test]
+    fn generic_into_buff_read_param_accepts_str_and_devices() {
+        fn remaining(r: impl IntoBuffRead<u8>) -> usize {
+            let mut buff = r.into_buff_read();
+            let demand = Demand::no_more_than(usize::MAX);
+            let Option::Some(segm) = buff.try_read(&demand).pick_left() else {
+                return 0;
+            };
+            TrSegmView::least_count(&segm)
+        }
+
+        assert_eq!(remaining("ab"), 2);
+        assert_eq!(remaining(&b"abc"[..]), 3);
+        assert_eq!(remaining(SliceBuffRead::new(b"abcd")), 4);
+    }
+
+    /// 验证 `&str` 作为 `IntoBuffRead<u8>` 来源时按字节借出。
+    /// Verify that `&str` borrows its bytes when used as an
+    /// `IntoBuffRead<u8>` source.
+    ///
+    /// - 测试目标 / Goal：`&str` 转换出的读设备能消费全部 UTF-8 字节。
+    ///   / The reader converted from `&str` consumes all UTF-8 bytes.
+    /// - 测试手段 / Method：把 `"abc"` 转成读设备并搬出 3 字节。
+    ///   / Convert `"abc"` into a reader and move out 3 bytes.
+    /// - 判定标准 / Criteria：搬出的内容为 `[b'a', b'b', b'c']`，读端状态为
+    ///   `(0, true)`。 / The moved bytes are `[b'a', b'b', b'c']` and the reader
+    ///   state becomes `(0, true)`.
+    #[test]
+    fn str_into_buff_read_consumes_bytes() {
+        let mut reader = "abc".into_buff_read();
+        let mut dst = [MaybeUninit::<u8>::uninit(); 3];
+        {
+            let demand = Demand::no_more_than(3);
+            let mut segm = reader
+                .try_read(&demand)
+                .pick_left()
+                .expect("str 读设备应能借出段");
+            // SAFETY: 源与目标都是 `u8`。
+            assert_eq!(unsafe { segm.move_items_to_buff(&mut dst) }, 3);
+        }
+        assert_eq!(reader.consumer_state(), Option::Some((0, true)));
+        let got = [
+            unsafe { dst[0].assume_init() },
+            unsafe { dst[1].assume_init() },
+            unsafe { dst[2].assume_init() },
+        ];
+        assert_eq!(got, *b"abc");
     }
 
     /// 验证 `&[T]` 可直接作为 `IntoSegmRef` 源，把元素搬进 `&mut [MaybeUninit<T>]`。

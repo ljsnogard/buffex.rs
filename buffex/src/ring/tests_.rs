@@ -1419,3 +1419,49 @@ fn wakeup_stress_compio_() {
         run_stress_on_two_threads_("compio", attempt, write, read, done_w, done_r);
     }
 }
+
+/// 验证 `Ring` 本体实现 `TrBuffTryFlush` / `TrBuffFlush`。
+/// Verify that `Ring` itself implements `TrBuffTryFlush` / `TrBuffFlush`.
+///
+/// - 测试目标 / Goal：环本体的 `try_flush` 立即成功，`close` 转发
+///   `close_producer`，`flush_async` 立即就绪。 / The ring's `try_flush`
+///   succeeds immediately, `close` forwards to `close_producer`, and
+///   `flush_async` is ready immediately.
+/// - 测试手段 / Method：构造空环，依次调用 `try_flush`、`close`、
+///   `flush_async` 并 poll 一次。 / Build an empty ring, then call `try_flush`,
+///   `close` and `flush_async`, polling the latter once.
+/// - 判定标准 / Criteria：关闭前 `is_producer_closed()` 为 false，`close` 后为
+///   true，`flush_async` 一次 poll 即返回 `Ok(())`。 / `is_producer_closed()`
+///   is false before closing and true afterwards, and `flush_async` polls to
+///   `Ok(())` in one step.
+#[test]
+fn ring_implements_buff_flush() {
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use abs_buff::{TrBuffFlush, TrBuffTryFlush};
+
+    let mut ring = new_ring_(8);
+    assert!(!ring.is_producer_closed(), "新环不应处于关闭状态");
+
+    ring.try_flush().expect("Ring::try_flush 应成功");
+    assert!(!ring.is_producer_closed(), "flush 不应改变关闭状态");
+
+    let mut fut = ring.flush_async();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let polled = Pin::new(&mut fut).poll(&mut cx);
+    assert!(
+        matches!(polled, Poll::Ready(Result::Ok(()))),
+        "flush_async 应一次 poll 即成功"
+    );
+
+    ring.close().expect("Ring::close 应成功");
+    assert!(ring.is_producer_closed(), "close 后生产端应处于关闭状态");
+
+    // close 幂等：再次调用仍成功。
+    ring.close().expect("Ring::close 应幂等");
+}

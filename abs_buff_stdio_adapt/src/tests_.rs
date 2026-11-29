@@ -140,9 +140,11 @@ struct ConservativeTx<W>(W);
 
 impl<W> TrProducerState for ConservativeTx<W> {}
 
+abs_buff::impl_into_buff_write!([W] ConservativeTx<W>, u8 where W: TrBuffWrite<u8>);
+
 impl<W> TrBuffTryWrite<u8> for ConservativeTx<W>
 where
-    W: TrBuffTryWrite<u8>,
+    W: TrBuffWrite<u8>,
 {
     type SegmMut<'f> = W::SegmMut<'f> where Self: 'f;
     type Err = W::Err;

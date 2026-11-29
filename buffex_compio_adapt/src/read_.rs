@@ -220,6 +220,10 @@ where
     }
 }
 
+abs_buff::impl_into_buff_read!([R, C, S] BuffRead<R, C, S>, u8
+    where R: AsyncRead + 'static, C: TrAllocConfig,
+          S: Borrow<Ring<RingBufOf<C>, u8>> + 'static);
+
 impl<R, C, S> TrBuffTryRead<u8> for BuffRead<R, C, S>
 where
     R: AsyncRead + 'static,

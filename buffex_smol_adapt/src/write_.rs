@@ -594,6 +594,10 @@ fn take_io_err_(err: TaggedError<io::Error, WriteErrTag>) -> (io::Error, WriteEr
     }
 }
 
+abs_buff::impl_into_buff_write!([W, C, S] BuffWrite<W, C, S>, u8
+    where W: AsyncWrite + Unpin, C: TrAllocConfig,
+          S: Borrow<Ring<RingBufOf<C>, u8>>);
+
 impl<W, C, S> TrBuffTryWrite<u8> for BuffWrite<W, C, S>
 where
     W: AsyncWrite + Unpin,
@@ -643,6 +647,10 @@ where
         self.tx_.producer_state()
     }
 }
+
+abs_buff::impl_into_buff_flush!([W, C, S] BuffWrite<W, C, S>, u8
+    where W: AsyncWrite + Unpin, C: TrAllocConfig,
+          S: Borrow<Ring<RingBufOf<C>, u8>>);
 
 impl<W, C, S> TrBuffTryFlush<u8> for BuffWrite<W, C, S>
 where

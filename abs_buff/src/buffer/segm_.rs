@@ -207,7 +207,7 @@ impl<'a> TrReclaim for SegmReclaim<'a> {
 //-- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
 /// A wrapper around a slice borrowed from a buffer and its reclaim function.
-/// Designed for [RingBuffer](crate::ring_buffer::RingBuffer) but capable of
+/// Designed for `RingBuffer` but capable of
 /// being a simple stream buffer to support the consuming semantics.
 #[repr(C)]
 pub struct SegmRef<'a, T, R>
@@ -707,9 +707,7 @@ impl<'a, T, R> TrSegmMut<'a, T> for SegmMut<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaim<'f> = SegmReclaim<'f>
-    where
-        Self: 'f;
+    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
 
     type TakeSegmMut<'f> = Option<SegmMut<'f, T, SegmReclaim<'f>>>
     where

@@ -1,5 +1,6 @@
 use core::{
     error,
+    fmt,
     future,
     marker::PhantomData,
     mem::{self, MaybeUninit},
@@ -115,7 +116,7 @@ pub struct BlackholeIoError;
 pub struct BlackholeIoAsync<'a, T>(PhantomData<fn(&'a ()) -> T>);
 
 impl core::fmt::Display for BlackholeIoError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[This is a blackhole!]")
     }
 }

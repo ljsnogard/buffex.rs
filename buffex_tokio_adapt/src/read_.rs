@@ -353,6 +353,10 @@ fn take_io_err_(
     }
 }
 
+abs_buff::impl_into_buff_read!([R, C, S] BuffRead<R, C, S>, u8
+    where R: AsyncRead + Unpin, C: TrAllocConfig,
+          S: Borrow<Ring<RingBufOf<C>, u8>>);
+
 impl<R, C, S> TrBuffTryRead<u8> for BuffRead<R, C, S>
 where
     R: AsyncRead + Unpin,

@@ -142,6 +142,8 @@ impl IrohWriter {
     }
 }
 
+abs_buff::impl_into_buff_write!(IrohWriter);
+
 impl TrBuffTryWrite<u8> for IrohWriter {
     type SegmMut<'f>
         = IrohWriterSegmMut<'f>

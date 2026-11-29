@@ -206,7 +206,7 @@ pub type ChildReclaim<'a> = SegmReclaim<'a>;
 
 /// 环形核心专用写段：两段物理空间视作逻辑上的一段（见模块文档）。
 ///
-/// drop 时把已消费量经 `R`（通常是 [`WriterReclaim`]）提交给核心，推进写位置
+/// drop 时把已消费量经 `R`（通常是 [`Reclaim`]）提交给核心，推进写位置
 /// 并触发消费端 hook。
 pub struct ReclSliceMut<'a, T, R>
 where
@@ -373,8 +373,7 @@ where
 {
     type Reclaim<'f> = ChildReclaim<'f> where Self: 'f;
 
-    type TakeSegmMut<'f>
-        = Option<SegmMut<'f, T, ChildReclaim<'f>>>
+    type TakeSegmMut<'f> = Option<SegmMut<'f, T, ChildReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
@@ -399,7 +398,7 @@ where
 
 /// 环形核心专用读段（窥视段是同一类型、只是 drop 时不提交）。
 ///
-/// drop 时把已消费量经 `R`（通常是 [`ReaderReclaim`]）提交给核心，推进读位置
+/// drop 时把已消费量经 `R`（通常是 [`Reclaim`]）提交给核心，推进读位置
 /// 并触发生产端 hook。
 pub struct ReclSliceRef<'a, T, R>
 where

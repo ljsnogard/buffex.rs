@@ -1,6 +1,7 @@
 use core::{
     borrow::{Borrow, BorrowMut},
     cell::UnsafeCell,
+    future,
     marker::{PhantomData, PhantomPinned},
     mem::MaybeUninit,
     slice,
@@ -149,7 +150,7 @@ where
     /// 关闭之后的读取语义：
     ///
     /// * 环里还有已提交数据 → 照常交付（即使不足 `Demand` 下限，见
-    ///   [`Ring::try_read_internal_`] 的「EOF 例外」）；
+    ///   `Ring::try_read_internal_` 的「EOF 例外」）；
     /// * 环已取空 → [`ConsumerError::Closing`]；
     /// * 正在 park 的消费者会被唤醒去重新判定，拿到 `Closing` 而不是永久挂起。
     ///
@@ -479,6 +480,9 @@ where
     }
 }
 
+abs_buff::impl_into_buff_write!([B, T] Ring<B, T>, T
+    where B: BorrowMut<[MaybeUninit<T>]>);
+
 impl<B, T> abs_buff::TrBuffTryWrite<T> for Ring<B, T>
 where
     B: BorrowMut<[MaybeUninit<T>]>,
@@ -507,6 +511,57 @@ where
         demand: &'f Demand<usize>,
     ) -> Self::WriteAsync<'f> {
         Ring::write_async(self, demand)
+    }
+}
+
+abs_buff::impl_into_buff_flush!([B, T] Ring<B, T>, T
+    where B: BorrowMut<[MaybeUninit<T>]>);
+
+/// 环本体作为**流写半边**时的收尾语义：`flush` 恒等成功，`close` 转发
+/// [`Ring::close_producer`]。
+///
+/// 纯内存环的下游就是环本身，字节一旦提交就已经“交出”，因此 `try_flush`
+/// 与 `flush_async` 都立即就绪；封口只需要置 `PRODUCER_CLOSED` 并唤醒
+/// park 在读端上的消费者，不需要等待。
+impl<B, T> abs_buff::TrBuffTryFlush<T> for Ring<B, T>
+where
+    B: BorrowMut<[MaybeUninit<T>]>,
+{
+    #[inline]
+    fn try_flush(&mut self) -> Result<(), Self::Err> {
+        Result::Ok(())
+    }
+
+    #[inline]
+    fn close(&mut self) -> Result<(), Self::Err> {
+        Ring::close_producer(self);
+        Result::Ok(())
+    }
+}
+
+impl<B, T> abs_buff::TrBuffFlush<T> for Ring<B, T>
+where
+    B: BorrowMut<[MaybeUninit<T>]>,
+{
+    /// 立即就绪：纯内存环没有"还在路上"的字节。
+    type FlushAsync<'f> = future::Ready<Result<(), ProducerError<usize>>>
+    where
+        Self: 'f;
+
+    #[inline]
+    fn flush_async(&mut self) -> Self::FlushAsync<'_> {
+        future::ready(Result::Ok(()))
+    }
+
+    /// 与同步 [`abs_buff::TrBuffTryFlush::close`] 同义：封口不需要等待。
+    type CloseAsync<'f> = future::Ready<Result<(), ProducerError<usize>>>
+    where
+        Self: 'f;
+
+    #[inline]
+    fn close_async(&mut self) -> Self::CloseAsync<'_> {
+        Ring::close_producer(self);
+        future::ready(Result::Ok(()))
     }
 }
 
@@ -574,7 +629,7 @@ pub(super) const MIN_CAPACITY: usize = 1;
 pub(super) const MAX_CAPACITY: usize = POS_MASK;
 
 /// 环形位置状态：读者位置 `rp` / 写者位置 `wp`（均为 `[0, capacity_)` 内的
-/// 物理索引）+ 跨末端标志 `rv`（即状态字中的 [`REVERSION`] 位）。
+/// 物理索引）+ 跨末端标志 `rv`（即状态字中的 `REVERSION` 位）。
 ///
 /// # 位置约定（REVERSION 方案，不再使用「空一槽」）
 ///
@@ -1012,6 +1067,9 @@ where
     }
 }
 
+abs_buff::impl_into_buff_read!([S, B, T] RingReader<S, B, T>, T
+    where S: Borrow<Ring<B, T>>, B: BorrowMut<[MaybeUninit<T>]>);
+
 impl<S, B, T> abs_buff::TrBuffTryRead<T> for RingReader<S, B, T>
 where
     S: Borrow<Ring<B, T>>,
@@ -1049,8 +1107,7 @@ where
 // RingWriter
 // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
-pub type RingSegmMut<'f, B, T> =
-    ReclSliceMut<'f, T, Reclaim<'f, Ring<B, T>>>;
+pub type RingSegmMut<'f, B, T> = ReclSliceMut<'f, T, Reclaim<'f, Ring<B, T>>>;
 
 #[derive(Debug)]
 pub struct RingWriter<S, B, T>
@@ -1126,6 +1183,9 @@ where
     }
 }
 
+abs_buff::impl_into_buff_write!([S, B, T] RingWriter<S, B, T>, T
+    where S: Borrow<Ring<B, T>>, B: BorrowMut<[MaybeUninit<T>]>);
+
 impl<S, B, T> abs_buff::TrBuffTryWrite<T> for RingWriter<S, B, T>
 where
     S: Borrow<Ring<B, T>>,
@@ -1158,6 +1218,9 @@ where
         RingWriter::write_async(self, demand)
     }
 }
+
+abs_buff::impl_into_buff_flush!([S, B, T] RingWriter<S, B, T>, T
+    where S: Borrow<Ring<B, T>>, B: BorrowMut<[MaybeUninit<T>]>);
 
 /// 全被动环作为**流写半边**时的收尾语义。
 ///
@@ -1197,25 +1260,23 @@ where
     B: BorrowMut<[MaybeUninit<T>]>,
 {
     /// 立即就绪：纯内存环没有"还在路上"的字节。
-    type FlushAsync<'f>
-        = core::future::Ready<Result<(), ProducerError<usize>>>
+    type FlushAsync<'f> = future::Ready<Result<(), ProducerError<usize>>>
     where
         Self: 'f;
 
     #[inline]
     fn flush_async(&mut self) -> Self::FlushAsync<'_> {
-        core::future::ready(Result::Ok(()))
+        future::ready(Result::Ok(()))
     }
 
     /// 与同步 [`abs_buff::TrBuffTryFlush::close`] 同义：封口不需要等待。
-    type CloseAsync<'f>
-        = core::future::Ready<Result<(), ProducerError<usize>>>
+    type CloseAsync<'f> = future::Ready<Result<(), ProducerError<usize>>>
     where
         Self: 'f;
 
     #[inline]
     fn close_async(&mut self) -> Self::CloseAsync<'_> {
         RingWriter::close(self);
-        core::future::ready(Result::Ok(()))
+        future::ready(Result::Ok(()))
     }
 }

@@ -513,12 +513,10 @@ impl<'a, T, R> TrSegmView for ReclSliceRef<'a, T, R>
 where
     R: TrReclaim,
 {
-    type SlicesIter<'f>
-        = core::iter::Filter<
-            core::array::IntoIter<&'f [T], 2>,
-            fn(&&'f [T]) -> bool,
-        >
-    where
+    type SlicesIter<'f> = core::iter::Filter<
+        core::array::IntoIter<&'f [T], 2>,
+        fn(&&'f [T]) -> bool,
+    > where
         Self: 'f,
         T: 'f;
     type Item = T;
@@ -549,8 +547,7 @@ where
 {
     type Reclaim<'f> = ChildReclaim<'f> where Self: 'f;
 
-    type TakeSegmRef<'f>
-        = Option<SegmRef<'f, T, ChildReclaim<'f>>>
+    type TakeSegmRef<'f> = Option<SegmRef<'f, T, ChildReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;

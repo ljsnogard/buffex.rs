@@ -220,9 +220,6 @@ where
     }
 }
 
-abs_buff::impl_into_buff_read!([R, C, S] BuffRead<R, C, S>, u8
-    where R: AsyncRead + 'static, C: TrAllocConfig,
-          S: Borrow<Ring<RingBufOf<C>, u8>> + 'static);
 
 impl<R, C, S> TrBuffTryRead<u8> for BuffRead<R, C, S>
 where
@@ -239,7 +236,7 @@ where
     #[inline]
     fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         // 委托给环：设备那一侧的进度由后台泵负责，这里只管借段。
         self.rx_.try_read(demand)
@@ -254,8 +251,7 @@ where
 {
     /// 直接复用 ring 生成的 future（本身就是 `gen_may_cancel_future` 的产物，
     /// `may_cancel_with` 指可用），因此这里不需要再造一层可取消包装。
-    type ReadAsync<'f>
-        = RingReadAsync<'f, 'f, RingBufOf<C>, u8>
+    type ReadAsync<'f> = RingReadAsync<'f, 'f, RingBufOf<C>, u8>
     where
         Self: 'f;
 

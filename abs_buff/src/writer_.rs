@@ -4,7 +4,6 @@ use anylr::SomeOf;
 use crate::{
     Demand,
     buffer::TrSegmMut,
-    convert::{IntoBuffFlush, IntoBuffTryFlush, IntoBuffTryWrite, IntoBuffWrite},
     error::{TrTaggedError, WriteErrTag},
 };
 
@@ -14,19 +13,13 @@ use crate::{
 /// [`IntoBuffTryWrite`]（`IntoBuff = Self`）。可以用
 /// [`impl_into_buff_write`](crate::impl_into_buff_write) 宏一并生成这两个
 /// 转换实现。
-pub trait TrBuffTryWrite<T = u8>
-where
-    Self: IntoBuffTryWrite<T, IntoBuff = Self>,
-{
-    type SegmMut<'f>: TrSegmMut<'f, T>
-    where
-        Self: 'f;
-
+pub trait TrBuffTryWrite<T = u8> {
+    type SegmMut<'f>: TrSegmMut<'f, T> where Self: 'f;
     type Err: TrTaggedError<WriteErrTag>;
 
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err>;
 }
 
@@ -40,12 +33,11 @@ where
 /// [`impl_into_buff_write`](crate::impl_into_buff_write) 宏生成对应的转换实现。
 pub trait TrBuffWrite<T = u8>
 where
-    Self: TrBuffTryWrite<T>
-        + IntoBuffWrite<T, IntoBuff = Self>,
+    Self: TrBuffTryWrite<T>,
 {
-    type WriteAsync<'f>: TrMayCancel<'f, MayCancelOutput =
-        SomeOf<Self::SegmMut<'f>, Self::Err>>
-    where
+    type WriteAsync<'f>: TrMayCancel<'f,
+        MayCancelOutput = SomeOf<Self::SegmMut<'f>, Self::Err>,
+    > where
         Self: 'f;
 
     /// Lend some segments for writing in an async manner. The total amount of
@@ -63,8 +55,7 @@ where
 /// [`impl_into_buff_flush`](crate::impl_into_buff_flush) 宏生成这两个转换实现。
 pub trait TrBuffTryFlush<T = u8>
 where
-    Self: TrBuffTryWrite<T>
-        + IntoBuffTryFlush<T, IntoBuff = Self>,
+    Self: TrBuffTryWrite<T>,
 {
     fn try_flush(&mut self) -> Result<(), Self::Err>;
 
@@ -80,21 +71,19 @@ where
 /// [`impl_into_buff_flush`](crate::impl_into_buff_flush) 宏生成对应的转换实现。
 pub trait TrBuffFlush<T = u8>
 where
-    Self: TrBuffWrite<T>
-        + TrBuffTryFlush<T>
-        + IntoBuffFlush<T, IntoBuff = Self>,
+    Self: TrBuffWrite<T> + TrBuffTryFlush<T>,
 {
-    type FlushAsync<'f>: TrMayCancel<'f, MayCancelOutput =
-        Result<(), <Self as TrBuffTryWrite<T>>::Err>>
-    where
+    type FlushAsync<'f>: TrMayCancel<'f,
+        MayCancelOutput = Result<(), <Self as TrBuffTryWrite<T>>::Err>,
+    > where
         Self: 'f;
 
     /// Make sure all the data in the buffer is delivered to the stream consumer.
     fn flush_async(&mut self) -> Self::FlushAsync<'_>;
 
-    type CloseAsync<'f>: TrMayCancel<'f, MayCancelOutput =
-        Result<(), <Self as TrBuffTryWrite<T>>::Err>>
-    where
+    type CloseAsync<'f>: TrMayCancel<'f,
+        MayCancelOutput = Result<(), <Self as TrBuffTryWrite<T>>::Err>,
+    > where
         Self: 'f;
 
     fn close_async(&mut self) -> Self::CloseAsync<'_>;

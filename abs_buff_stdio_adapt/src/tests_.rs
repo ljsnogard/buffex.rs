@@ -140,8 +140,6 @@ struct ConservativeTx<W>(W);
 
 impl<W> TrProducerState for ConservativeTx<W> {}
 
-abs_buff::impl_into_buff_write!([W] ConservativeTx<W>, u8 where W: TrBuffWrite<u8>);
-
 impl<W> TrBuffTryWrite<u8> for ConservativeTx<W>
 where
     W: TrBuffWrite<u8>,
@@ -151,7 +149,7 @@ where
 
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         self.0.try_write(demand)
     }

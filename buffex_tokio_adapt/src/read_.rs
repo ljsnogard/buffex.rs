@@ -176,7 +176,7 @@ where
     /// `Drained`，设备已结束且环已取空时返回 `Closing`。
     pub fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmRef<'f, RingBufOf<C>, u8>, ConsumerError<usize>> {
         // 同步推一轮：`poll_once_` 只 poll 一次，设备此刻没数据（Pending）就放弃本轮。
         let _ = poll_once_(self.pump_());
@@ -353,27 +353,20 @@ fn take_io_err_(
     }
 }
 
-abs_buff::impl_into_buff_read!([R, C, S] BuffRead<R, C, S>, u8
-    where R: AsyncRead + Unpin, C: TrAllocConfig,
-          S: Borrow<Ring<RingBufOf<C>, u8>>);
-
 impl<R, C, S> TrBuffTryRead<u8> for BuffRead<R, C, S>
 where
     R: AsyncRead + Unpin,
     C: TrAllocConfig,
     S: Borrow<Ring<RingBufOf<C>, u8>>,
 {
-    type SegmRef<'f>
-        = RingSegmRef<'f, RingBufOf<C>, u8>
-    where
-        Self: 'f;
+    type SegmRef<'f> = RingSegmRef<'f, RingBufOf<C>, u8> where Self: 'f;
 
     type Err = ConsumerError<usize>;
 
     #[inline]
     fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         BuffRead::try_read(self, demand)
     }
@@ -385,10 +378,7 @@ where
     C: TrAllocConfig,
     S: Borrow<Ring<RingBufOf<C>, u8>>,
 {
-    type ReadAsync<'f>
-        = BuffReadOpAsync<'f, 'f, R, C, S>
-    where
-        Self: 'f;
+    type ReadAsync<'f> = BuffReadOpAsync<'f, 'f, R, C, S> where Self: 'f;
 
     #[inline]
     fn read_async<'f>(

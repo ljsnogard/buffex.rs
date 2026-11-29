@@ -262,10 +262,6 @@ where
     }
 }
 
-abs_buff::impl_into_buff_write!([W, C, S] BuffWrite<W, C, S>, u8
-    where W: AsyncWrite + 'static, C: TrAllocConfig,
-          S: Borrow<Ring<RingBufOf<C>, u8>> + 'static);
-
 impl<W, C, S> TrBuffTryWrite<u8> for BuffWrite<W, C, S>
 where
     W: AsyncWrite + 'static,
@@ -282,7 +278,7 @@ where
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         // 委托给环：向设备搬运的进度由后台泵负责，这里只管借段。
         self.tx_.try_write(demand)
@@ -296,8 +292,7 @@ where
     S: Borrow<Ring<RingBufOf<C>, u8>> + 'static,
 {
     /// 直接复用 ring 生成的 future（见 `BuffRead::ReadAsync` 的说明）。
-    type WriteAsync<'f>
-        = RingWriteAsync<'f, 'f, RingBufOf<C>, u8>
+    type WriteAsync<'f> = RingWriteAsync<'f, 'f, RingBufOf<C>, u8>
     where
         Self: 'f;
 
@@ -320,10 +315,6 @@ where
         self.tx_.producer_state()
     }
 }
-
-abs_buff::impl_into_buff_flush!([W, C, S] BuffWrite<W, C, S>, u8
-    where W: AsyncWrite + 'static, C: TrAllocConfig,
-          S: Borrow<Ring<RingBufOf<C>, u8>> + 'static);
 
 impl<W, C, S> TrBuffTryFlush<u8> for BuffWrite<W, C, S>
 where

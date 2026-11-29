@@ -1,3 +1,5 @@
+use core::borrow::BorrowMut;
+
 use crate::writer_::{TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite};
 
 /// 把「同步写来源」适配成 [`TrBuffTryWrite`] 设备。
@@ -15,9 +17,10 @@ use crate::writer_::{TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite};
 /// impl_into_buff_write!(MyWriter);
 /// ```
 pub trait IntoBuffTryWrite<T = u8> {
-    type IntoBuff: TrBuffTryWrite<T>;
+    type Buff: TrBuffTryWrite<T>;
+    type Into: BorrowMut<Self::Buff>;
 
-    fn into_buff_try_write(self) -> Self::IntoBuff;
+    fn into_buff_try_write(self) -> Self::Into;
 }
 
 /// 把「异步写来源」适配成 [`TrBuffWrite`] 设备。
@@ -36,9 +39,10 @@ pub trait IntoBuffTryWrite<T = u8> {
 /// consume(&mut storage[..]); // &mut [u8] 来源
 /// ```
 pub trait IntoBuffWrite<T = u8> {
-    type IntoBuff: TrBuffWrite<T>;
+    type Buff: TrBuffWrite<T>;
+    type Into: BorrowMut<Self::Buff>;
 
-    fn into_buff_write(self) -> Self::IntoBuff;
+    fn into_buff_write(self) -> Self::Into;
 }
 
 /// 把「同步刷新来源」适配成 [`TrBuffTryFlush`] 设备。
@@ -53,9 +57,10 @@ pub trait IntoBuffWrite<T = u8> {
 /// impl_into_buff_flush!(MyWriter);
 /// ```
 pub trait IntoBuffTryFlush<T = u8> {
-    type IntoBuff: TrBuffTryFlush<T>;
+    type Buff: TrBuffTryFlush<T>;
+    type Into: BorrowMut<Self::Buff>;
 
-    fn into_buff_try_flush(self) -> Self::IntoBuff;
+    fn into_buff_try_flush(self) -> Self::Into;
 }
 
 /// 把「异步刷新来源」适配成 [`TrBuffFlush`] 设备。
@@ -72,7 +77,59 @@ pub trait IntoBuffTryFlush<T = u8> {
 /// }
 /// ```
 pub trait IntoBuffFlush<T = u8> {
-    type IntoBuff: TrBuffFlush<T>;
+    type Buff: TrBuffFlush<T>;
+    type Into: BorrowMut<Self::Buff>;
 
-    fn into_buff_flush(self) -> Self::IntoBuff;
+    fn into_buff_flush(self) -> Self::Into;
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+impl<B, T> IntoBuffTryWrite<T> for &mut B
+where
+    B: TrBuffTryWrite<T>,
+{
+    type Buff = B;
+    type Into = Self;
+
+    fn into_buff_try_write(self) -> Self::Into {
+        self
+    }
+}
+
+impl<B, T> IntoBuffWrite<T> for &mut B
+where
+    B: TrBuffWrite<T>,
+{
+    type Buff = B;
+    type Into = Self;
+
+    fn into_buff_write(self) -> Self::Into {
+        self
+    }
+}
+
+impl<B, T> IntoBuffTryFlush<T> for &mut B
+where
+    B: TrBuffTryFlush<T>,
+{
+    type Buff = B;
+    type Into = Self;
+
+    fn into_buff_try_flush(self) -> Self::Into {
+        self
+    }
+}
+
+impl<B, T> IntoBuffFlush<T> for &mut B
+where
+    B: TrBuffFlush<T>,
+{
+    type Buff = B;
+    type Into = Self;
+
+    fn into_buff_flush(self) -> Self::Into {
+        self
+    }
 }

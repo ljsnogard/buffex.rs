@@ -89,15 +89,18 @@ where
     /// will no longer drop by this `SegmRef<T>`. And the return result of
     /// `least_count()`, either from this `SegmRef<T>` or from the target
     /// `SegmMut<T>` shall change.
-    fn move_items_to<'f>(
+    fn move_items_to<'f, 't>(
         &'f mut self,
-        target: impl IntoSegmMut<'f, T>,
-    ) -> usize {
+        target: impl IntoSegmMut<'t, T>,
+    ) -> usize
+    where
+        T: 't,
+    {
         let mut target = target.into_segm_mut();
         let mut c = 0usize;
-        while self.least_count() > 0 && target.least_count() > 0 {
+        while self.least_count() > 0 && target.borrow_mut().least_count() > 0 {
             let mut src_segm = self.as_segm_ref();
-            let mut dst_segm = target.as_segm_mut();
+            let mut dst_segm = target.borrow_mut().as_segm_mut();
             c += src_segm.move_items_to_segm(&mut dst_segm);
         }
         c
@@ -127,7 +130,10 @@ where
     /// Take a slice starting from the beginning of the unconsumed part, length
     /// suggested by the demand argument. Will reduce the length of actually
     /// consumed.
-    fn take_segm_mut<'f>(&'f mut self, demand: &Demand<usize>) -> Self::TakeSegmMut<'f>;
+    fn take_segm_mut<'f>(
+        &'f mut self,
+        demand: &Demand<usize>,
+    ) -> Self::TakeSegmMut<'f>;
 
     /// Get the first part of contiguous memory as a child segment.
     ///
@@ -147,15 +153,18 @@ where
     ///
     /// This function heavily relies on `as_segm_mut` and `as_segm_ref` to
     /// do the actual memory copying.
-    fn move_items_from<'f>(
+    fn move_items_from<'f, 't>(
         &'f mut self,
-        source: impl IntoSegmRef<'f, T>,
-    ) -> usize {
+        source: impl IntoSegmRef<'t, T>,
+    ) -> usize
+    where
+        T: 't,
+    {
         let mut source = source.into_segm_ref();
         let mut c = 0usize;
-        while self.least_count() > 0 && source.least_count() > 0 {
+        while self.least_count() > 0 && source.borrow_mut().least_count() > 0 {
             let mut dst_segm = self.as_segm_mut();
-            let mut src_segm = source.as_segm_ref();
+            let mut src_segm = source.borrow_mut().as_segm_ref();
             c += dst_segm.move_items_from_segm(&mut src_segm);
         }
         c
@@ -648,16 +657,14 @@ where
     }
 }
 
-impl<'a, T, R> TrSegmRef<'a, T> for SegmRef<'a, T, R>
+impl<'b, 's, T, R> TrSegmRef<'s, T> for SegmRef<'b, T, R>
 where
+    'b: 's,
     R: TrReclaim,
 {
-    type Reclaim<'f> = SegmReclaim<'f>
-    where
-        Self: 'f;
+    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
 
-    type TakeSegmRef<'f>
-        = Option<SegmRef<'f, T, SegmReclaim<'f>>>
+    type TakeSegmRef<'f> = Option<SegmRef<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
@@ -703,12 +710,12 @@ where
     }
 }
 
-impl<'a, T, R> TrSegmMut<'a, T> for SegmMut<'a, T, R>
+impl<'b, 's, T, R> TrSegmMut<'s, T> for SegmMut<'b, T, R>
 where
+    'b: 's,
     R: TrReclaim,
 {
     type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
-
     type TakeSegmMut<'f> = Option<SegmMut<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,

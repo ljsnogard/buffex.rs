@@ -167,7 +167,6 @@ where
     T: Copy,
 {
     type SegmRef<'f> = SegmRef<'f, T, SegmReclaim<'f>> where Self: 'f;
-
     type Err = SliceBuffError<ReadErrTag>;
 
     fn try_read<'f>(
@@ -193,13 +192,11 @@ impl<'a, T> TrBuffRead<T> for SliceBuffRead<'a, T>
 where
     T: Copy,
 {
-    type ReadAsync<'f> = ReadySegm<Self::SegmRef<'f>, Self::Err>
-    where
-        Self: 'f;
+    type ReadAsync<'f> = ReadySegm<Self::SegmRef<'f>, Self::Err> where Self: 'f;
 
     fn read_async<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> Self::ReadAsync<'f> {
         ReadySegm::new(<Self as TrBuffTryRead<T>>::try_read(self, demand))
     }
@@ -250,7 +247,6 @@ where
     T: Copy,
 {
     type SegmMut<'f> = SegmMut<'f, T, SegmReclaim<'f>> where Self: 'f;
-
     type Err = SliceBuffError<WriteErrTag>;
 
     fn try_write<'f>(
@@ -290,7 +286,7 @@ where
 
     fn write_async<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> Self::WriteAsync<'f> {
         ReadySegm::new(<Self as TrBuffTryWrite<T>>::try_write(self, demand))
     }
@@ -336,26 +332,21 @@ where
 // 切片 → 缓冲设备的转换
 // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
 
-// 切片包装设备自身的「自反」转换由宏生成，避免手写模板代码。`TrBuffTryRead`
-// 等 trait 要求实现者同时满足同名的 `IntoBuff*` super trait，因此这里用宏
-// 一次性补齐 `IntoBuffTryRead` + `IntoBuffRead`（写/刷新同理）。
-crate::impl_into_buff_read!(['a, T] SliceBuffRead<'a, T>, T where T: Copy);
-crate::impl_into_buff_write!(['a, T] SliceBuffWrite<'a, T>, T where T: Copy);
-crate::impl_into_buff_flush!(['a, T] SliceBuffWrite<'a, T>, T where T: Copy);
-
 // `&str` 是只读的字节来源：按 UTF-8 字节借出连续段。
 impl<'a> IntoBuffTryRead<u8> for &'a str {
-    type IntoBuff = SliceBuffRead<'a, u8>;
+    type Buff = SliceBuffRead<'a, u8>;
+    type Into = Self::Buff;
 
-    fn into_buff_try_read(self) -> Self::IntoBuff {
+    fn into_buff_try_read(self) -> Self::Into {
         SliceBuffRead::new(self.as_bytes())
     }
 }
 
 impl<'a> IntoBuffRead<u8> for &'a str {
-    type IntoBuff = SliceBuffRead<'a, u8>;
+    type Buff = SliceBuffRead<'a, u8>;
+    type Into = Self::Buff;
 
-    fn into_buff_read(self) -> Self::IntoBuff {
+    fn into_buff_read(self) -> Self::Into {
         SliceBuffRead::new(self.as_bytes())
     }
 }
@@ -364,9 +355,10 @@ impl<'a, T> IntoBuffTryRead<T> for &'a [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffRead<'a, T>;
+    type Buff = SliceBuffRead<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_try_read(self) -> Self::IntoBuff {
+    fn into_buff_try_read(self) -> Self::Into {
         SliceBuffRead::new(self)
     }
 }
@@ -375,9 +367,10 @@ impl<'a, T> IntoBuffRead<T> for &'a [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffRead<'a, T>;
+    type Buff = SliceBuffRead<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_read(self) -> Self::IntoBuff {
+    fn into_buff_read(self) -> Self::Into {
         SliceBuffRead::new(self)
     }
 }
@@ -386,9 +379,10 @@ impl<'a, T> IntoBuffTryRead<T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffRead<'a, T>;
+    type Buff = SliceBuffRead<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_try_read(self) -> Self::IntoBuff {
+    fn into_buff_try_read(self) -> Self::Into {
         let data: &'a [T] = self;
         SliceBuffRead::new(data)
     }
@@ -398,9 +392,10 @@ impl<'a, T> IntoBuffRead<T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffRead<'a, T>;
+    type Buff = SliceBuffRead<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_read(self) -> Self::IntoBuff {
+    fn into_buff_read(self) -> Self::Into {
         let data: &'a [T] = self;
         SliceBuffRead::new(data)
     }
@@ -410,9 +405,10 @@ impl<'a, T> IntoBuffTryWrite<T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffWrite<'a, T>;
+    type Buff = SliceBuffWrite<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_try_write(self) -> Self::IntoBuff {
+    fn into_buff_try_write(self) -> Self::Buff {
         SliceBuffWrite::new(self)
     }
 }
@@ -421,9 +417,10 @@ impl<'a, T> IntoBuffWrite<T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffWrite<'a, T>;
+    type Buff = SliceBuffWrite<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_write(self) -> Self::IntoBuff {
+    fn into_buff_write(self) -> Self::Into {
         SliceBuffWrite::new(self)
     }
 }
@@ -432,9 +429,10 @@ impl<'a, T> IntoBuffTryFlush<T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffWrite<'a, T>;
+    type Buff = SliceBuffWrite<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_try_flush(self) -> Self::IntoBuff {
+    fn into_buff_try_flush(self) -> Self::Into {
         SliceBuffWrite::new(self)
     }
 }
@@ -443,9 +441,10 @@ impl<'a, T> IntoBuffFlush<T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoBuff = SliceBuffWrite<'a, T>;
+    type Buff = SliceBuffWrite<'a, T>;
+    type Into = Self::Buff;
 
-    fn into_buff_flush(self) -> Self::IntoBuff {
+    fn into_buff_flush(self) -> Self::Into {
         SliceBuffWrite::new(self)
     }
 }
@@ -653,9 +652,10 @@ impl<'a, T> TrSegmMut<'a, T> for SliceSegmMut<'a, T> {
 ///
 /// [`MaybeUninit::assume_init_read`]: core::mem::MaybeUninit::assume_init_read
 impl<'a, T> IntoSegmRef<'a, T> for &'a [MaybeUninit<T>] {
-    type IntoSegmRef = SliceSegmRef<'a, T>;
+    type Segm = SliceSegmRef<'a, T>;
+    type Into = Self::Segm;
 
-    fn into_segm_ref(self) -> Self::IntoSegmRef {
+    fn into_segm_ref(self) -> Self::Into {
         let len = self.len();
         let ptr = self.as_ptr().cast::<T>();
         // SAFETY:
@@ -671,9 +671,10 @@ impl<'a, T> IntoSegmRef<'a, T> for &'a [T]
 where
     T: Copy,
 {
-    type IntoSegmRef = SliceSegmRef<'a, T>;
+    type Segm = SliceSegmRef<'a, T>;
+    type Into = Self::Segm;
 
-    fn into_segm_ref(self) -> Self::IntoSegmRef {
+    fn into_segm_ref(self) -> Self::Into {
         SliceSegmRef::new_(self)
     }
 }
@@ -682,18 +683,20 @@ impl<'a, T> IntoSegmRef<'a, T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoSegmRef = SliceSegmRef<'a, T>;
+    type Segm = SliceSegmRef<'a, T>;
+    type Into = Self::Segm;
 
-    fn into_segm_ref(self) -> Self::IntoSegmRef {
+    fn into_segm_ref(self) -> Self::Into {
         let source: &'a [T] = self;
         SliceSegmRef::new_(source)
     }
 }
 
 impl<'a, T> IntoSegmMut<'a, T> for &'a mut [MaybeUninit<T>] {
-    type IntoSegmMut = SliceSegmMut<'a, T>;
+    type Segm = SliceSegmMut<'a, T>;
+    type Into = Self::Segm;
 
-    fn into_segm_mut(self) -> Self::IntoSegmMut {
+    fn into_segm_mut(self) -> Self::Into {
         SliceSegmMut::new_(self)
     }
 }
@@ -702,9 +705,10 @@ impl<'a, T> IntoSegmMut<'a, T> for &'a mut [T]
 where
     T: Copy,
 {
-    type IntoSegmMut = SliceSegmMut<'a, T>;
+    type Segm = SliceSegmMut<'a, T>;
+    type Into = Self::Segm;
 
-    fn into_segm_mut(self) -> Self::IntoSegmMut {
+    fn into_segm_mut(self) -> Self::Into {
         let len = self.len();
         let ptr = self.as_mut_ptr().cast::<MaybeUninit<T>>();
         // SAFETY:
@@ -722,7 +726,7 @@ where
 
 #[cfg(test)]
 mod tests_ {
-    use std::{string::String, vec::Vec};
+    use std::{borrow::BorrowMut, string::String, vec::Vec};
 
     use super::*;
     use crate::convert::{IntoBuffFlush, IntoBuffRead, IntoBuffWrite};
@@ -828,9 +832,8 @@ mod tests_ {
         {
             let mut writer = storage.as_mut_slice().into_buff_write();
             {
-                let demand = Demand::no_more_than(2);
                 let mut segm = writer
-                    .try_write(&demand)
+                    .try_write(&Demand::no_more_than(2))
                     .pick_left()
                     .expect("第一次写应能借出段");
                 assert_eq!(segm.move_items_from(&[1u8, 2][..]), 2);
@@ -838,9 +841,8 @@ mod tests_ {
             assert_eq!(writer.producer_state(), Option::Some((2, false)));
 
             {
-                let demand = Demand::no_more_than(4);
                 let mut segm = writer
-                    .try_write(&demand)
+                    .try_write(&Demand::no_more_than(4))
                     .pick_left()
                     .expect("第二次写应继续借出剩余段");
                 assert_eq!(segm.move_items_from(&[3u8, 4][..]), 2);
@@ -848,9 +850,11 @@ mod tests_ {
             assert_eq!(writer.producer_state(), Option::Some((0, true)));
 
             TrBuffTryFlush::close(&mut writer).expect("close 应成功");
-            let demand = Demand::no_more_than(1);
             assert!(
-                writer.try_write(&demand).pick_left().is_none(),
+                writer
+                    .try_write(&Demand::no_more_than(1))
+                    .pick_left()
+                    .is_none(),
                 "close 后不应再借出写段"
             );
         }
@@ -888,8 +892,11 @@ mod tests_ {
             .expect("空需求必须报错");
         assert!(matches!(err, SliceBuffError::Empty(WriteErrTag::Closing)));
 
-        let ok = Demand::no_more_than(1);
-        assert!(reader.try_read(&ok).pick_left().is_some());
+        assert!(reader
+            .try_read(&Demand::no_more_than(1))
+            .pick_left()
+            .is_some()
+        );
     }
 
     /// 验证切片直接实现 `IntoBuffRead` / `IntoBuffWrite` / `IntoBuffFlush`。
@@ -918,10 +925,9 @@ mod tests_ {
         let mut storage = [0u8; 3];
         let sink: &mut [u8] = &mut storage;
         let mut writer = sink.into_buff_write();
-        let demand = Demand::no_more_than(3);
         {
             let mut segm = writer
-                .try_write(&demand)
+                .try_write(&Demand::no_more_than(3))
                 .pick_left()
                 .expect("写端应能借出段");
             assert_eq!(segm.move_items_from(&[1u8, 2, 3][..]), 3);
@@ -951,8 +957,10 @@ mod tests_ {
     fn generic_into_buff_read_param_accepts_str_and_devices() {
         fn remaining(r: impl IntoBuffRead<u8>) -> usize {
             let mut buff = r.into_buff_read();
-            let demand = Demand::no_more_than(usize::MAX);
-            let Option::Some(segm) = buff.try_read(&demand).pick_left() else {
+            let opt_segm = buff
+                .borrow_mut()
+                .try_read(&Demand::no_more_than(usize::MAX));
+            let Option::Some(segm) = opt_segm.pick_left() else {
                 return 0;
             };
             TrSegmView::least_count(&segm)
@@ -960,7 +968,7 @@ mod tests_ {
 
         assert_eq!(remaining("ab"), 2);
         assert_eq!(remaining(&b"abc"[..]), 3);
-        assert_eq!(remaining(SliceBuffRead::new(b"abcd")), 4);
+        assert_eq!(remaining(&mut SliceBuffRead::new(b"abcd")), 4);
     }
 
     /// 验证 `&str` 作为 `IntoBuffRead<u8>` 来源时按字节借出。
@@ -979,9 +987,8 @@ mod tests_ {
         let mut reader = "abc".into_buff_read();
         let mut dst = [MaybeUninit::<u8>::uninit(); 3];
         {
-            let demand = Demand::no_more_than(3);
             let mut segm = reader
-                .try_read(&demand)
+                .try_read(&Demand::no_more_than(3))
                 .pick_left()
                 .expect("str 读设备应能借出段");
             // SAFETY: 源与目标都是 `u8`。

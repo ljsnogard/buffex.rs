@@ -1,3 +1,5 @@
+use core::borrow::BorrowMut;
+
 use crate::buffer::{TrSegmMut, TrSegmRef};
 
 /// 把 `self` 转换为一个读段 [`TrSegmRef`]。
@@ -38,9 +40,10 @@ use crate::buffer::{TrSegmMut, TrSegmRef};
 /// assert_eq!(segm.least_count(), 3);
 /// ```
 pub trait IntoSegmRef<'a, T = u8> {
-    type IntoSegmRef: TrSegmRef<'a, T>;
+    type Segm: TrSegmRef<'a, T>;
+    type Into: BorrowMut<Self::Segm>;
 
-    fn into_segm_ref(self) -> Self::IntoSegmRef;
+    fn into_segm_ref(self) -> Self::Into;
 }
 
 /// 把 `self` 转换为一个写段 [`TrSegmMut`]。
@@ -76,33 +79,36 @@ pub trait IntoSegmRef<'a, T = u8> {
 /// assert_eq!(segm.least_count(), 2);
 /// ```
 pub trait IntoSegmMut<'a, T = u8> {
-    type IntoSegmMut: TrSegmMut<'a, T>;
+    type Segm: TrSegmMut<'a, T>;
+    type Into: BorrowMut<Self::Segm>;
 
-    fn into_segm_mut(self) -> Self::IntoSegmMut;
+    fn into_segm_mut(self) -> Self::Into;
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // Fundamental implement (refective)
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-impl<'a, S, T> IntoSegmRef<'a, T> for S
+impl<'a, S, T> IntoSegmRef<'a, T> for &'a mut S
 where
     S: TrSegmRef<'a, T>,
 {
-    type IntoSegmRef = Self;
+    type Segm = S;
+    type Into = &'a mut S;
 
-    fn into_segm_ref(self) -> Self::IntoSegmRef {
+    fn into_segm_ref(self) -> Self::Into {
         self
     }
 }
 
-impl<'a, S, T> IntoSegmMut<'a, T> for S
+impl<'a, S, T> IntoSegmMut<'a, T> for &'a mut S
 where
     S: TrSegmMut<'a, T>,
 {
-    type IntoSegmMut = Self;
+    type Segm = S;
+    type Into = &'a mut S;
 
-    fn into_segm_mut(self) -> Self::IntoSegmMut {
+    fn into_segm_mut(self) -> Self::Into {
         self
     }
 }

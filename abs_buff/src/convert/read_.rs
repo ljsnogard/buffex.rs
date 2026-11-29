@@ -1,3 +1,5 @@
+use core::borrow::BorrowMut;
+
 use crate::reader_::{TrBuffRead, TrBuffTryRead};
 
 /// 把「同步读来源」适配成 [`TrBuffTryRead`] 设备。
@@ -24,9 +26,10 @@ use crate::reader_::{TrBuffRead, TrBuffTryRead};
 /// consume("hello");
 /// ```
 pub trait IntoBuffTryRead<T = u8> {
-    type IntoBuff: TrBuffTryRead<T>;
+    type Buff: TrBuffTryRead<T>;
+    type Into: BorrowMut<Self::Buff>;
 
-    fn into_buff_try_read(self) -> Self::IntoBuff;
+    fn into_buff_try_read(self) -> Self::Into;
 }
 
 /// 把「异步读来源」适配成 [`TrBuffRead`] 设备。
@@ -48,7 +51,32 @@ pub trait IntoBuffTryRead<T = u8> {
 /// consume(SliceBuffRead::new(b"hello")); // 设备自身
 /// ```
 pub trait IntoBuffRead<T = u8> {
-    type IntoBuff: TrBuffRead<T>;
+    type Buff: TrBuffRead<T>;
+    type Into: BorrowMut<Self::Buff>;
 
-    fn into_buff_read(self) -> Self::IntoBuff;
+    fn into_buff_read(self) -> Self::Into;
+}
+
+impl<B, T> IntoBuffTryRead<T> for &mut B
+where
+    B: TrBuffTryRead<T>,
+{
+    type Buff = B;
+    type Into = Self;
+
+    fn into_buff_try_read(self) -> Self::Into {
+        self
+    }
+}
+
+impl<B, T> IntoBuffRead<T> for &mut B
+where
+    B: TrBuffRead<T>,
+{
+    type Buff = B;
+    type Into = Self;
+
+    fn into_buff_read(self) -> Self::Into {
+        self
+    }
 }

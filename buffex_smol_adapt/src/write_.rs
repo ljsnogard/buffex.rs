@@ -373,7 +373,7 @@ where
     /// [`take_error`](Self::take_error) 取回）。
     pub fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmMut<'f, RingBufOf<C>, u8>, ProducerError<usize>> {
         if matches!(&self.drive_, Drive_::Manual { .. }) {
             // 同步冲一轮：把环里已提交的数据交给设备（try-once，设备收不下就算了）。
@@ -594,27 +594,20 @@ fn take_io_err_(err: TaggedError<io::Error, WriteErrTag>) -> (io::Error, WriteEr
     }
 }
 
-abs_buff::impl_into_buff_write!([W, C, S] BuffWrite<W, C, S>, u8
-    where W: AsyncWrite + Unpin, C: TrAllocConfig,
-          S: Borrow<Ring<RingBufOf<C>, u8>>);
-
 impl<W, C, S> TrBuffTryWrite<u8> for BuffWrite<W, C, S>
 where
     W: AsyncWrite + Unpin,
     C: TrAllocConfig,
     S: Borrow<Ring<RingBufOf<C>, u8>>,
 {
-    type SegmMut<'f>
-        = RingSegmMut<'f, RingBufOf<C>, u8>
-    where
-        Self: 'f;
+    type SegmMut<'f> = RingSegmMut<'f, RingBufOf<C>, u8> where Self: 'f;
 
     type Err = ProducerError<usize>;
 
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         BuffWrite::try_write(self, demand)
     }
@@ -626,13 +619,13 @@ where
     C: TrAllocConfig,
     S: Borrow<Ring<RingBufOf<C>, u8>>,
 {
-    type WriteAsync<'f>
-        = BuffWriteOpAsync<'f, 'f, W, C, S>
-    where
-        Self: 'f;
+    type WriteAsync<'f> = BuffWriteOpAsync<'f, 'f, W, C, S> where Self: 'f;
 
     #[inline]
-    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
+    fn write_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> Self::WriteAsync<'f> {
         BuffWrite::write_async(self, demand)
     }
 }
@@ -647,10 +640,6 @@ where
         self.tx_.producer_state()
     }
 }
-
-abs_buff::impl_into_buff_flush!([W, C, S] BuffWrite<W, C, S>, u8
-    where W: AsyncWrite + Unpin, C: TrAllocConfig,
-          S: Borrow<Ring<RingBufOf<C>, u8>>);
 
 impl<W, C, S> TrBuffTryFlush<u8> for BuffWrite<W, C, S>
 where

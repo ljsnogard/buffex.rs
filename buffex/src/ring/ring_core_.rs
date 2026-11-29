@@ -184,7 +184,7 @@ where
     #[inline]
     pub fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmRef<'f, B, T>, ConsumerError<usize>> {
         self.try_read_(demand)
     }
@@ -192,7 +192,7 @@ where
     #[inline]
     pub fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmMut<'f, B, T>, ProducerError<usize>> {
         self.try_write_(demand)
     }
@@ -236,7 +236,7 @@ where
 
     fn try_read_<'f>(
         &'f self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<ReclSliceRef<'f, T, Reclaim<'f, Self>>, ConsumerError<usize>> {
         self.try_read_internal_(demand)
             .map(|(start, take)| self.create_read_segm_(start, take))
@@ -245,7 +245,7 @@ where
 
     fn try_write_<'f>(
         &'f self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<ReclSliceMut<'f, T, Reclaim<'f, Self>>, ProducerError<usize>> {
         self.try_write_internal_(demand)
             .map(|(start, take)| self.create_write_segm_(start, take))
@@ -480,9 +480,6 @@ where
     }
 }
 
-abs_buff::impl_into_buff_write!([B, T] Ring<B, T>, T
-    where B: BorrowMut<[MaybeUninit<T>]>);
-
 impl<B, T> abs_buff::TrBuffTryWrite<T> for Ring<B, T>
 where
     B: BorrowMut<[MaybeUninit<T>]>,
@@ -493,7 +490,7 @@ where
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         Ring::try_write_(self, demand)
     }
@@ -513,9 +510,6 @@ where
         Ring::write_async(self, demand)
     }
 }
-
-abs_buff::impl_into_buff_flush!([B, T] Ring<B, T>, T
-    where B: BorrowMut<[MaybeUninit<T>]>);
 
 /// 环本体作为**流写半边**时的收尾语义：`flush` 恒等成功，`close` 转发
 /// [`Ring::close_producer`]。
@@ -1015,7 +1009,7 @@ where
     #[inline]
     pub fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmRef<'f, B, T>, ConsumerError<usize>> {
         self.ring_ref_.borrow().try_read_(demand)
     }
@@ -1067,9 +1061,6 @@ where
     }
 }
 
-abs_buff::impl_into_buff_read!([S, B, T] RingReader<S, B, T>, T
-    where S: Borrow<Ring<B, T>>, B: BorrowMut<[MaybeUninit<T>]>);
-
 impl<S, B, T> abs_buff::TrBuffTryRead<T> for RingReader<S, B, T>
 where
     S: Borrow<Ring<B, T>>,
@@ -1081,7 +1072,7 @@ where
     #[inline]
     fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         RingReader::try_read(self, demand)
     }
@@ -1131,7 +1122,7 @@ where
     #[inline]
     pub fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmMut<'f, B, T>, ProducerError<usize>> {
         self.ring_ref_.borrow().try_write_(demand)
     }
@@ -1183,9 +1174,6 @@ where
     }
 }
 
-abs_buff::impl_into_buff_write!([S, B, T] RingWriter<S, B, T>, T
-    where S: Borrow<Ring<B, T>>, B: BorrowMut<[MaybeUninit<T>]>);
-
 impl<S, B, T> abs_buff::TrBuffTryWrite<T> for RingWriter<S, B, T>
 where
     S: Borrow<Ring<B, T>>,
@@ -1197,7 +1185,7 @@ where
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         RingWriter::try_write(self, demand)
     }
@@ -1218,9 +1206,6 @@ where
         RingWriter::write_async(self, demand)
     }
 }
-
-abs_buff::impl_into_buff_flush!([S, B, T] RingWriter<S, B, T>, T
-    where S: Borrow<Ring<B, T>>, B: BorrowMut<[MaybeUninit<T>]>);
 
 /// 全被动环作为**流写半边**时的收尾语义。
 ///

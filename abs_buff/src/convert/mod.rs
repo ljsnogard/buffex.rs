@@ -25,7 +25,6 @@
 //!   （调用方保证已初始化）；
 //! - [`IntoSegmMut`]：`&mut [MaybeUninit<T>]`、`&mut [T]`（`T: Copy`）。
 
-mod macros_;
 mod read_;
 mod segm_;
 mod write_;

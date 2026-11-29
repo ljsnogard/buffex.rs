@@ -83,9 +83,9 @@ where
         if buff_r.consumer_state().is_none_or(|(c, b)| c == 0 && b) {
             return PipeJoinIoResult::RxDrained(c);
         }
-        let r_demand = Demand::no_more_than(usize::MAX - c);
+        let demand = Demand::no_more_than(usize::MAX - c);
         let mut r_res = buff_r
-            .read_async(&r_demand)
+            .read_async(&demand)
             .may_cancel_with(cancel.child_token())
             .await;
 
@@ -99,9 +99,9 @@ where
                         break;
                     }
                 }
-                let w_demand = Demand::no_more_than(rx_buf_capacity);
+                let demand = Demand::no_more_than(rx_buf_capacity);
                 let mut w_res = buff_w
-                    .write_async(&w_demand)
+                    .write_async(&demand)
                     .may_cancel_with(cancel.child_token())
                     .await;
 

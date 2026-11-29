@@ -68,25 +68,26 @@ where
 /// `dst` 已经按子段 drop 时回收的消费量推进。
 pub fn test_move_items_to<'seg, T, S, D>(
     src: &mut S,
-    dst: &mut D,
+    dst: &'seg mut D,
     expect: &[T],
 ) -> usize
 where
     S: TrSegmRef<'seg, T>,
     D: TrSegmMut<'seg, T>,
-    T: Copy + PartialEq + Debug,
+    T: Copy + PartialEq + Debug + 'seg,
 {
     // 先验证源段的剩余内容；
     assert_view_eq(src, expect);
-    // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）。
-    let moved = src.move_items_to(dst.as_segm_mut());
-    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
-    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
+    // `move_items_to` 会接管目标引用，因此在 move 之前完成目标侧断言。
     assert_eq!(
         dst.least_count(),
-        0,
-        "目标段必须被全部填充（其容量需恰好为 expect.len()）"
+        expect.len(),
+        "目标段容量必须恰好为 expect.len()"
     );
+    // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）。
+    let moved = src.move_items_to(dst);
+    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
+    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
     moved
 }
 
@@ -96,19 +97,24 @@ where
 /// 这里把 `src` 借出的整段（`as_segm_ref`）作为源传入，因此调用返回后
 /// `src` 已经按子段 drop 时回收的消费量推进。
 pub fn test_move_items_from<'seg, T, S, D>(
-    src: &mut S,
+    src: &'seg mut S,
     dst: &mut D,
     expect: &[T],
 ) -> usize
 where
     S: TrSegmRef<'seg, T>,
     D: TrSegmMut<'seg, T>,
-    T: Copy + PartialEq + Debug,
+    T: Copy + PartialEq + Debug + 'seg,
 {
     assert_view_eq(src, expect);
-    let moved = dst.move_items_from(src.as_segm_ref());
+    // `move_items_from` 会接管源引用，因此在 move 之前完成源侧断言。
+    assert_eq!(
+        dst.least_count(),
+        expect.len(),
+        "目标段容量必须恰好为 expect.len()"
+    );
+    let moved = dst.move_items_from(src);
     assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
-    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
     assert_eq!(
         dst.least_count(),
         0,
@@ -250,5 +256,66 @@ impl TrOutput<u8> for TestOutput {
             data.push(unsafe { m.assume_init_read() });
         }
         ReadySegm::new(SomeOf::new_left(n))
+    }
+}
+
+#[cfg(test)]
+mod tests_ {
+    use core::{mem::MaybeUninit, pin::Pin};
+
+    use abs_buff::buffer::{SegmMut, SegmReclaim, SegmRef};
+
+    use super::{read_initialized, test_move_items_from, test_move_items_to};
+
+    /// 验证 testkit 的两个 `move_items_*` 断言函数能在真实段类型上工作。
+    /// Verify that the testkit's two `move_items_*` assertion helpers work on
+    /// real segment types.
+    ///
+    /// - 测试目标 / Goal：`test_move_items_to` 与 `test_move_items_from` 在
+    ///   `SegmRef` / `SegmMut` 上完成全量搬运并通过内部断言。 / The two
+    ///   helpers perform a full move on `SegmRef` / `SegmMut` and pass their
+    ///   internal assertions.
+    /// - 测试手段 / Method：用 3 字节数据分别构造源段与目标段，先调用
+    ///   `test_move_items_to`，再调用 `test_move_items_from`。 / Build 3-byte
+    ///   source/target segments and call `test_move_items_to` followed by
+    ///   `test_move_items_from`.
+    /// - 判定标准 / Criteria：两次都返回 3，目标缓冲分别变成 `[1, 2, 3]` 与
+    ///   `[4, 5, 6]`。 / Both calls return 3 and the target buffers become
+    ///   `[1, 2, 3]` and `[4, 5, 6]` respectively.
+    #[test]
+    fn testkit_move_items_helpers_on_segments() {
+        // test_move_items_to
+        let data = [1u8, 2, 3];
+        let mut src_off = 0usize;
+        let mut src = SegmRef::new(&data, SegmReclaim::new(Pin::new(&mut src_off)));
+        let mut dst_buf = [MaybeUninit::<u8>::uninit(); 3];
+        let mut dst_off = 0usize;
+        let mut dst = SegmMut::new(
+            &mut dst_buf,
+            SegmReclaim::new(Pin::new(&mut dst_off)),
+        );
+        assert_eq!(test_move_items_to(&mut src, &mut dst, &[1, 2, 3]), 3);
+        drop(dst);
+        assert_eq!(read_initialized(&dst_buf, 3), vec![1, 2, 3]);
+
+        // test_move_items_from
+        let data_from = [4u8, 5, 6];
+        let mut src_from_off = 0usize;
+        let mut src_from = SegmRef::new(
+            &data_from,
+            SegmReclaim::new(Pin::new(&mut src_from_off)),
+        );
+        let mut dst_from_buf = [MaybeUninit::<u8>::uninit(); 3];
+        let mut dst_from_off = 0usize;
+        let mut dst_from = SegmMut::new(
+            &mut dst_from_buf,
+            SegmReclaim::new(Pin::new(&mut dst_from_off)),
+        );
+        assert_eq!(
+            test_move_items_from(&mut src_from, &mut dst_from, &[4, 5, 6]),
+            3
+        );
+        drop(dst_from);
+        assert_eq!(read_initialized(&dst_from_buf, 3), vec![4, 5, 6]);
     }
 }

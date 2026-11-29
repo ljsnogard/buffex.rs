@@ -351,6 +351,8 @@ impl<'a, T> IntoBuffRead<T> for SliceBuffRead<'a, T>
 where
     T: Copy,
 {
+    type IntoBuff = Self;
+
     fn into_buff_read(self) -> Self::IntoBuff {
         self
     }
@@ -371,6 +373,8 @@ impl<'a, T> IntoBuffWrite<T> for SliceBuffWrite<'a, T>
 where
     T: Copy,
 {
+    type IntoBuff = Self;
+
     fn into_buff_write(self) -> Self::IntoBuff {
         self
     }
@@ -380,6 +384,8 @@ impl<'a, T> IntoBuffTryFlush<T> for SliceBuffWrite<'a, T>
 where
     T: Copy,
 {
+    type IntoBuff = Self;
+
     fn into_buff_try_flush(self) -> Self::IntoBuff {
         self
     }
@@ -389,6 +395,8 @@ impl<'a, T> IntoBuffFlush<T> for SliceBuffWrite<'a, T>
 where
     T: Copy,
 {
+    type IntoBuff = Self;
+
     fn into_buff_flush(self) -> Self::IntoBuff {
         self
     }
@@ -405,10 +413,12 @@ where
     }
 }
 
-impl<T> IntoBuffRead<T> for &[T]
+impl<'a, T> IntoBuffRead<T> for &'a [T]
 where
     T: Copy,
 {
+    type IntoBuff = SliceBuffRead<'a, T>;
+
     fn into_buff_read(self) -> Self::IntoBuff {
         SliceBuffRead::new(self)
     }
@@ -430,6 +440,8 @@ impl<'a, T> IntoBuffRead<T> for &'a mut [T]
 where
     T: Copy,
 {
+    type IntoBuff = SliceBuffRead<'a, T>;
+
     fn into_buff_read(self) -> Self::IntoBuff {
         let data: &'a [T] = self;
         SliceBuffRead::new(data)
@@ -447,28 +459,34 @@ where
     }
 }
 
-impl<T> IntoBuffWrite<T> for &mut [T]
+impl<'a, T> IntoBuffWrite<T> for &'a mut [T]
 where
     T: Copy,
 {
+    type IntoBuff = SliceBuffWrite<'a, T>;
+
     fn into_buff_write(self) -> Self::IntoBuff {
         SliceBuffWrite::new(self)
     }
 }
 
-impl<T> IntoBuffTryFlush<T> for &mut [T]
+impl<'a, T> IntoBuffTryFlush<T> for &'a mut [T]
 where
     T: Copy,
 {
+    type IntoBuff = SliceBuffWrite<'a, T>;
+
     fn into_buff_try_flush(self) -> Self::IntoBuff {
         SliceBuffWrite::new(self)
     }
 }
 
-impl<T> IntoBuffFlush<T> for &mut [T]
+impl<'a, T> IntoBuffFlush<T> for &'a mut [T]
 where
     T: Copy,
 {
+    type IntoBuff = SliceBuffWrite<'a, T>;
+
     fn into_buff_flush(self) -> Self::IntoBuff {
         SliceBuffWrite::new(self)
     }

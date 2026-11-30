@@ -40,7 +40,7 @@ use compio::{io::AsyncRead, runtime::JoinHandle};
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
-    buffer::{TrBuffSegmMut, TrConsumerState},
+    buffer::TrConsumerState,
     error::ReadErrTag,
     io::TrInput,
     x_deps::anylr::{self, SomeOf},
@@ -220,6 +220,7 @@ where
     }
 }
 
+
 impl<R, C, S> TrBuffTryRead<u8> for BuffRead<R, C, S>
 where
     R: AsyncRead + 'static,
@@ -235,7 +236,7 @@ where
     #[inline]
     fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         // 委托给环：设备那一侧的进度由后台泵负责，这里只管借段。
         self.rx_.try_read(demand)
@@ -250,8 +251,7 @@ where
 {
     /// 直接复用 ring 生成的 future（本身就是 `gen_may_cancel_future` 的产物，
     /// `may_cancel_with` 指可用），因此这里不需要再造一层可取消包装。
-    type ReadAsync<'f>
-        = RingReadAsync<'f, 'f, RingBufOf<C>, u8>
+    type ReadAsync<'f> = RingReadAsync<'f, 'f, RingBufOf<C>, u8>
     where
         Self: 'f;
 
@@ -344,7 +344,7 @@ async fn read_pump_<R, C, S>(
                 // 消费端已关闭（适配器被 drop）：泵没有继续搬运的意义。
                 return;
             };
-            let moved = segm.move_items_from_as_buff(&staged[off..n]);
+            let moved = segm.move_items_from_buff(&staged[off..n]);
             // 段在这里 drop：按已写入量 advance_write，唤醒等待的读端。
             drop(segm);
             if moved == 0 {

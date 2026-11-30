@@ -13,7 +13,7 @@ use buffex_tokio_adapt::{
     BuffWrite, DefaultAllocConfig,
     x_deps::abs_buff::{
         self, Demand, TrBuffFlush, TrBuffTryFlush, TrBuffWrite,
-        buffer::TrBuffSegmMut,
+        buffer::TrSegmMut,
     },
 };
 use tokio::io::AsyncReadExt;
@@ -29,7 +29,7 @@ fn payload_(len: usize) -> Vec<u8> {
 async fn submit_all_<T>(tx: &mut T, payload: &[u8])
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: abs_buff::buffer::TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: abs_buff::buffer::TrSegmMut<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut off = 0usize;
@@ -37,7 +37,7 @@ where
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("应当能借出写段");
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0usize, "借出的写段不应为空");
         off += moved;
         drop(segm); // 提交进环

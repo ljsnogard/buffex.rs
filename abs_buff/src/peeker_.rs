@@ -2,12 +2,12 @@ use abs_cancel::TrMayCancel;
 use anylr::SomeOf;
 
 use crate::{
-    buffer::TrBuffSegmRef,
+    buffer::TrSegmRef,
     error::{ReadErrTag, TrTaggedError},
 };
 
 pub trait TrBuffTryPeek<T = u8> {
-    type SegmPeek<'f>: TrBuffSegmRef<'f, T> where Self: 'f;
+    type SegmPeek<'f>: TrSegmRef<'f, T> where Self: 'f;
 
     type Err: TrTaggedError<ReadErrTag>;
 

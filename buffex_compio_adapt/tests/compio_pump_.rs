@@ -25,7 +25,7 @@ use std::{
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
     error::{ReadErrTag, WriteErrTag},
     x_deps::abs_cancel::{CancelledToken, TrMayCancel},
 };
@@ -234,7 +234,7 @@ fn payload_(len: usize) -> Vec<u8> {
 async fn drain_read_<T>(rx: &mut T) -> (Vec<u8>, bool)
 where
     T: TrBuffRead<u8> + Unpin,
-    for<'s> T::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> T::SegmRef<'s>: TrSegmRef<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut got = Vec::new();
@@ -250,8 +250,8 @@ where
         if staging.len() < now {
             staging.resize(now, MaybeUninit::uninit());
         }
-        let moved = segm.move_items_to_buff(&mut staging[..now]);
-        // SAFETY: `move_items_to_buff` 已初始化前 `moved` 个元素，且 `MaybeUninit<u8>`
+        let moved = segm.move_items_to(&mut staging[..now]);
+        // SAFETY: `move_items_to` 已初始化前 `moved` 个元素，且 `MaybeUninit<u8>`
         // 与 `u8` 同布局、`u8` 无无效位模式。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };
@@ -265,7 +265,7 @@ where
 async fn read_exact_or_less_<T>(rx: &mut T, want: usize) -> Vec<u8>
 where
     T: TrBuffRead<u8> + Unpin,
-    for<'s> T::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> T::SegmRef<'s>: TrSegmRef<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut got = Vec::with_capacity(want);
@@ -281,7 +281,7 @@ where
         if staging.len() < now {
             staging.resize(now, MaybeUninit::uninit());
         }
-        let moved = segm.move_items_to_buff(&mut staging[..now]);
+        let moved = segm.move_items_to(&mut staging[..now]);
         // SAFETY: 同 `drain_read_`。
         let bytes =
             unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), moved) };
@@ -297,7 +297,7 @@ where
 async fn fill_write_<T>(tx: &mut T, payload: &[u8]) -> usize
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
     T::Err: core::fmt::Debug,
 {
     let mut off = 0usize;
@@ -308,7 +308,7 @@ where
             Option::Some(segm) => segm,
             Option::None => break, // 已关闭：剩下的写不进去了
         };
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0, "借出的写段不应为空");
         off += moved;
         drop(segm); // 提交：进入环，等待泵搬给设备
@@ -841,7 +841,7 @@ fn segment_types_are_abs_buff_segments_() {
     {
         fn check_<'s, X: TrBuffTryRead<u8> + 's>()
         where
-            X::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+            X::SegmRef<'s>: TrSegmRef<'s, u8>,
         {
         }
         check_::<'static, BuffRead<R, C, S>>();
@@ -855,7 +855,7 @@ fn segment_types_are_abs_buff_segments_() {
     {
         fn check_<'s, X: TrBuffTryWrite<u8> + 's>()
         where
-            X::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+            X::SegmMut<'s>: TrSegmMut<'s, u8>,
         {
         }
         check_::<'static, BuffWrite<W, C, S>>();

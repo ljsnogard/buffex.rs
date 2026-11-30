@@ -1,5 +1,6 @@
 use core::{
     error,
+    fmt,
     future,
     marker::PhantomData,
     mem::{self, MaybeUninit},
@@ -14,7 +15,8 @@ use crate::error::{ReadErrTag, TrTaggedError, WriteErrTag};
 /// A device that will produce data. And the data shall be buffered when taking
 /// taking out of them from this device.
 pub trait TrInput<T = u8> {
-    type ReadAsync<'f>: TrMayCancel<'f, MayCancelOutput = SomeOf<usize, Self::Err>>
+    type ReadAsync<'f>: TrMayCancel<'f, MayCancelOutput =
+        SomeOf<usize, Self::Err>>
     where
         Self: 'f,
         T: 'f;
@@ -43,7 +45,8 @@ pub trait TrInput<T = u8> {
 /// A device that will consume data. And the data shall be offered with
 /// a buffer.
 pub trait TrOutput<T = u8> {
-    type WriteAsync<'f>: TrMayCancel<'f, MayCancelOutput = SomeOf<usize, Self::Err>>
+    type WriteAsync<'f>: TrMayCancel<'f, MayCancelOutput =
+        SomeOf<usize, Self::Err>>
     where
         Self: 'f,
         T: 'f;
@@ -113,7 +116,7 @@ pub struct BlackholeIoError;
 pub struct BlackholeIoAsync<'a, T>(PhantomData<fn(&'a ()) -> T>);
 
 impl core::fmt::Display for BlackholeIoError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "[This is a blackhole!]")
     }
 }

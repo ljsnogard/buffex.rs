@@ -10,7 +10,7 @@
 
 use abs_art::{SPAWN_LOCAL, TrLocalScope};
 use abs_art_smol::Runtime;
-use abs_buff::{Demand, TrBuffWrite, buffer::TrBuffSegmMut};
+use abs_buff::{Demand, TrBuffWrite, buffer::TrSegmMut};
 use buffex_smol_adapt::{BuffWrite, DefaultAllocConfig, x_deps::abs_buff};
 use futures_lite::{future::block_on, io::AsyncReadExt};
 
@@ -18,14 +18,14 @@ use futures_lite::{future::block_on, io::AsyncReadExt};
 async fn write_all_<T>(tx: &mut T, payload: &[u8])
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
 {
     let mut off = 0usize;
     while off < payload.len() {
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("写入：环应当可借段");
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0, "借出的写段不应为空");
         off += moved;
         drop(segm); // 提交进环：此后由后台泵搬给设备

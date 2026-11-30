@@ -74,9 +74,10 @@
 //! # 零拷贝：段直连设备
 //!
 //! 搬运**不经中转缓冲**：借到环的读段后，直接把段交给
-//! `move_items_into_output_async(&mut output, &demand)`（`output` 是 [`WriteAsOutput`]
-//! 包的设备）。设备收下多少，段的 offset 就推进多少，drop 时按该量 `advance_read`
-//! 释放环空间。
+//! `move_items_into_output_async(&mut output)`（`output` 是 [`WriteAsOutput`]
+//! 包的设备）。该方法不带 `Demand`，会循环把段内剩余元素交给设备直到段空或出现
+//! 终止错误；设备收下多少，段的 offset 就推进多少，drop 时按该量
+//! `advance_read` 释放环空间。
 //!
 //! 这条路径依赖「部分搬运是逐段提交的」：内部每次设备写完成才计入已搬量并推进 offset，
 //! 因此「设备只收下一部分」不会丢字节——没写完的部分仍在段里，下一次继续。真正可能
@@ -115,7 +116,7 @@ use abs_art::{SPAWN_LOCAL, TrJoinHandle, TrLocalScope};
 use abs_art_tokio::{JoinHandle, Runtime};
 use abs_buff::{
     Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmRef, TrProducerState},
+    buffer::{TrSegmRef, TrProducerState},
     error::{TrErrorWrapper, WriteErrTag},
     x_deps::{abs_cancel, anylr},
 };
@@ -403,7 +404,7 @@ where
     /// [`take_error`](Self::take_error) 取回）。
     pub fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<RingSegmMut<'f, RingBufOf<C>, u8>, ProducerError<usize>> {
         if matches!(&self.drive_, Drive_::Manual { .. }) {
             // 同步冲一轮：把环里已提交的数据交给设备（try-once，设备收不下就算了）。
@@ -482,7 +483,7 @@ where
         let moved = {
             let mut dev = ZeroWriteAsErr(&mut *dev_);
             let mut output = WriteAsOutput::new(&mut dev);
-            segm.move_items_into_output_async(&mut output, &demand)
+            segm.move_items_into_output_async(&mut output)
                 .may_cancel_with(cancel.child_token())
                 .await
         };
@@ -598,7 +599,7 @@ where
         // 唤醒。「设备只收下一部分」不会丢字节——没写完的部分仍留在段里。
         let moved = {
             let mut output = WriteAsOutput::new(&mut dev);
-            segm.move_items_into_output_async(&mut output, &Demand::at_least(1))
+            segm.move_items_into_output_async(&mut output)
                 .await
         };
         drop(segm);
@@ -688,17 +689,14 @@ where
     C: TrAllocConfig,
     S: Borrow<Ring<RingBufOf<C>, u8>>,
 {
-    type SegmMut<'f>
-        = RingSegmMut<'f, RingBufOf<C>, u8>
-    where
-        Self: 'f;
+    type SegmMut<'f> = RingSegmMut<'f, RingBufOf<C>, u8> where Self: 'f;
 
     type Err = ProducerError<usize>;
 
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         BuffWrite::try_write(self, demand)
     }
@@ -710,10 +708,7 @@ where
     C: TrAllocConfig,
     S: Borrow<Ring<RingBufOf<C>, u8>>,
 {
-    type WriteAsync<'f>
-        = BuffWriteOpAsync<'f, 'f, W, C, S>
-    where
-        Self: 'f;
+    type WriteAsync<'f> = BuffWriteOpAsync<'f, 'f, W, C, S> where Self: 'f;
 
     #[inline]
     fn write_async<'f>(

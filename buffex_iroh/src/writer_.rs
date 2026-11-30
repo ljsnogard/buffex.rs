@@ -119,13 +119,16 @@ impl IrohWriter {
     /// 环满返回 [`ProducerError::Stuffed`]，写方向已关闭返回 [`ProducerError::Closing`]。
     pub fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<IrohWriterSegmMut<'f>, ProducerError<usize>> {
         self.tx_.try_write(demand)
     }
 
     /// 借出可写段（异步）：环满时先推进「环 → 设备」的搬运，再等生产端腾出空间。
-    pub fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> IrohWriterWriteAsync<'f> {
+    pub fn write_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> IrohWriterWriteAsync<'f> {
         self.tx_.write_async(demand)
     }
 
@@ -143,30 +146,26 @@ impl IrohWriter {
 }
 
 impl TrBuffTryWrite<u8> for IrohWriter {
-    type SegmMut<'f>
-        = IrohWriterSegmMut<'f>
-    where
-        Self: 'f;
-
+    type SegmMut<'f>= IrohWriterSegmMut<'f> where Self: 'f;
     type Err = ProducerError<usize>;
 
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         IrohWriter::try_write(self, demand)
     }
 }
 
 impl TrBuffWrite<u8> for IrohWriter {
-    type WriteAsync<'f>
-        = IrohWriterWriteAsync<'f>
-    where
-        Self: 'f;
+    type WriteAsync<'f> = IrohWriterWriteAsync<'f> where Self: 'f;
 
     #[inline]
-    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
+    fn write_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> Self::WriteAsync<'f> {
         IrohWriter::write_async(self, demand)
     }
 }

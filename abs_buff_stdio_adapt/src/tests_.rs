@@ -41,7 +41,7 @@ use std::{
 
 use abs_buff::{
     Demand, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrProducerState},
+    buffer::TrProducerState,
     x_deps::{abs_cancel, anylr::SomeOf},
 };
 use abs_buff_testkit::read_initialized;
@@ -87,8 +87,8 @@ fn make_cb_pair(cap: usize) -> (CbTx, CbRx) {
 /// 把 `data` 全部写入环形管道写端（同步 API，供后台线程使用）。
 ///
 /// 经 `TrBuffTryWrite::try_write` 借出写段，数据经段原语
-/// `move_items_from_as_buff` 位拷贝进缓冲，段 drop 时提交（推进写位置、唤醒
-/// 读端）。可能分多次借用直到写完。
+/// `move_items_from` 位拷贝进缓冲，段 drop 时提交（推进写位置、唤醒读端）。
+/// 可能分多次借用直到写完。
 fn cb_write_all(tx: &mut CbTx, data: &[u8]) {
     let mut off = 0usize;
     while off < data.len() {
@@ -99,7 +99,7 @@ fn cb_write_all(tx: &mut CbTx, data: &[u8]) {
         // 只搬本轮剩余载荷：借到的写段可能比剩余数据大。
         let n = core::cmp::min(segm.least_count(), data.len() - off);
         assert!(n > 0, "借到的写段不可能为空");
-        let moved = segm.move_items_from_as_buff(&data[off..off + n]);
+        let moved = segm.move_items_from(&data[off..off + n]);
         assert_eq!(moved, n);
         drop(segm);
         off += n;
@@ -115,9 +115,7 @@ fn cb_drain_available(rx: &mut CbRx) -> Vec<u8> {
         let n = segm.least_count();
         assert!(n > 0, "读段不可能为空");
         let mut dst: Vec<MaybeUninit<u8>> = (0..n).map(|_| MaybeUninit::uninit()).collect();
-        // SAFETY: 把缓冲段中的 `u8` 逐位搬进 `dst`（段 drop 时推进读位置）；
-        // `u8` 无 drop 需求，`dst` 在搬移期间被独占借用。
-        let moved = unsafe { segm.move_items_to_buff(&mut dst) };
+        let moved = segm.move_items_to(&mut dst);
         assert_eq!(moved, n);
         out.extend(read_initialized(&dst, dst.len()));
         drop(segm);
@@ -144,14 +142,14 @@ impl<W> TrProducerState for ConservativeTx<W> {}
 
 impl<W> TrBuffTryWrite<u8> for ConservativeTx<W>
 where
-    W: TrBuffTryWrite<u8>,
+    W: TrBuffWrite<u8>,
 {
     type SegmMut<'f> = W::SegmMut<'f> where Self: 'f;
     type Err = W::Err;
 
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         self.0.try_write(demand)
     }

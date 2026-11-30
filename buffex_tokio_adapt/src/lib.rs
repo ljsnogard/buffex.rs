@@ -80,7 +80,7 @@
 //! .expect("容量合法");
 //! let demand = abs_buff::Demand::at_least(1);
 //! let some = rx.read_async(&demand).await;
-//! // ……消费借到的段（`move_items_to_buff` / `move_items_into_output_async`）……
+//! // ……消费借到的段（`move_items_to` / `move_items_into_output_async`）……
 //!
 //! // 出向：调用方 → 环 → 设备。
 //! let mut tx = BuffWrite::<_, DefaultAllocConfig>::try_new(
@@ -100,7 +100,7 @@
 //! `buffex` 的段有两种视图，**只有一种会推进消费**：
 //!
 //! * `iter_slices()` 是**窥视**：给出 `&[u8]`，既不推进段内已消费量，drop 段时也不提交；
-//! * `move_items_to_buff` / `move_items_into_output_async` **搬出多少就消费多少**，
+//! * `move_items_to` / `move_items_into_output_async` **搬出多少就消费多少**，
 //!   drop 段时按该量推进位置。
 //!
 //! 出向还有一层：**段 drop 只是提交进环**，不等于已经写进设备；收尾必须 await

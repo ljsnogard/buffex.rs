@@ -5,9 +5,9 @@
 //! * [`TestErr`]：只作为 `TrInput` / `TrOutput` 的 `Err` 出现的错误类型；
 //! * [`TestInput`] / [`TestOutput`]：把数据与读写位置放在 `Arc` 里，因此
 //!   **设备被缓冲（或别的所有者）拿走之后，测试仍能观察进度**；
-//! * [`test_move_items_to_segm`] / [`test_move_items_from_segm`]：针对
-//!   `TrBuffSegmRef` / `TrBuffSegmMut` 的 `move_items_*` **trait 默认实现**
-//!   的泛型断言函数；
+//! * [`test_move_items_to`] / [`test_move_items_from`]：针对
+//!   `TrSegmRef` / `TrSegmMut` 的 `move_items_*` **trait 默认实现**的泛型
+//!   断言函数；
 //! * [`read_initialized`]：把 `MaybeUninit` 缓冲里已初始化的元素读出来。
 //!
 //! 本 crate 只用于测试，因此直接依赖 `std`（`Arc` / `Mutex` / `Vec`）。
@@ -33,7 +33,7 @@ use std::{
 
 use abs_buff::{
     ReadySegm,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
     error::{ReadErrTag, WriteErrTag, TrTaggedError},
     io::{TrInput, TrOutput},
     x_deps::anylr::SomeOf,
@@ -45,7 +45,7 @@ use abs_buff::{
 /// 末端的环绕段），这里按顺序拼接校验，确保视图语义与内容都正确。
 fn assert_view_eq<T, S>(segm: &S, expect: &[T])
 where
-    S: TrBuffSegmView<Item = T>,
+    S: TrSegmView<Item = T>,
     T: Copy + PartialEq + Debug,
 {
     assert_eq!(segm.least_count(), expect.len(), "剩余数量必须等于期望数量");
@@ -59,117 +59,61 @@ where
     assert_eq!(off, expect.len(), "各物理段拼接后必须恰好覆盖期望内容");
 }
 
-/// 泛型测试：`TrBuffSegmRef::move_items_to_segm` 的 trait 默认实现。
+/// 泛型测试：`TrSegmRef::move_items_to` 的 trait 默认实现。
 ///
 /// 把 `src` 的全部剩余元素搬进 `dst`，校验搬移数量、两侧消费量与源内容；
 /// `dst` 的内容由调用方在底层存储上校验。
-pub fn test_move_items_to_segm<'seg, T, S, D>(
+///
+/// 这里把 `dst` 借出的整段（`as_segm_mut`）作为目标传入，因此调用返回后
+/// `dst` 已经按子段 drop 时回收的消费量推进。
+pub fn test_move_items_to<'seg, T, S, D>(
     src: &mut S,
-    dst: &mut D,
+    dst: &'seg mut D,
     expect: &[T],
 ) -> usize
 where
-    S: TrBuffSegmRef<'seg, T>,
-    D: TrBuffSegmMut<'seg, T>,
-    T: Copy + PartialEq + Debug,
+    S: TrSegmRef<'seg, T>,
+    D: TrSegmMut<'seg, T>,
+    T: Copy + PartialEq + Debug + 'seg,
 {
     // 先验证源段的剩余内容；
     assert_view_eq(src, expect);
-    // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）；
-    let moved = TrBuffSegmRef::move_items_to_segm(src, dst);
-    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
-    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
+    // `move_items_to` 会接管目标引用，因此在 move 之前完成目标侧断言。
     assert_eq!(
         dst.least_count(),
-        0,
-        "目标段必须被全部填充（其容量需恰好为 expect.len()）"
+        expect.len(),
+        "目标段容量必须恰好为 expect.len()"
     );
+    // 显式调用 trait 默认实现（不经过具体类型可能存在的固有 move 方法）。
+    let moved = src.move_items_to(dst);
+    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
+    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
     moved
 }
 
-/// 泛型测试：`TrBuffSegmMut::move_items_from_segm` 的 trait 默认实现
-/// （`move_items_to_segm` 的镜像，从目标段一侧发起）。
-pub fn test_move_items_from_segm<'seg, T, S, D>(
-    src: &mut S,
+/// 泛型测试：`TrSegmMut::move_items_from` 的 trait 默认实现
+/// （`test_move_items_to` 的镜像，从目标段一侧发起）。
+///
+/// 这里把 `src` 借出的整段（`as_segm_ref`）作为源传入，因此调用返回后
+/// `src` 已经按子段 drop 时回收的消费量推进。
+pub fn test_move_items_from<'seg, T, S, D>(
+    src: &'seg mut S,
     dst: &mut D,
     expect: &[T],
 ) -> usize
 where
-    S: TrBuffSegmRef<'seg, T>,
-    D: TrBuffSegmMut<'seg, T>,
-    T: Copy + PartialEq + Debug,
+    S: TrSegmRef<'seg, T>,
+    D: TrSegmMut<'seg, T>,
+    T: Copy + PartialEq + Debug + 'seg,
 {
     assert_view_eq(src, expect);
-    let moved = TrBuffSegmMut::move_items_from_segm(dst, src);
-    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
-    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
+    // `move_items_from` 会接管源引用，因此在 move 之前完成源侧断言。
     assert_eq!(
         dst.least_count(),
-        0,
-        "目标段必须被全部填充（其容量需恰好为 expect.len()）"
+        expect.len(),
+        "目标段容量必须恰好为 expect.len()"
     );
-    moved
-}
-
-/// 泛型测试：`TrBuffSegmRef::move_items_to_buff` 的 trait 默认实现。
-///
-/// 把 `src` 的全部剩余元素搬进 `dst` 缓冲，内容直接在缓冲上校验。
-///
-/// ## Safety
-///
-/// 与 `move_items_to_buff` 相同：被搬移的元素按位拷贝、不再由段 drop；
-/// 调用方需保证 `T` 无需要 drop 的资源。
-pub unsafe fn test_move_items_to_buff<'seg, T, S>(
-    src: &mut S,
-    dst: &mut [MaybeUninit<T>],
-    expect: &[T],
-) -> usize
-where
-    S: TrBuffSegmRef<'seg, T>,
-    T: Copy + PartialEq + Debug,
-{
-    assert_view_eq(src, expect);
-    assert!(dst.len() >= expect.len(), "目标缓冲必须足以容纳全部元素");
-    // SAFETY: 测试数据为无需 drop 的简单类型（调用方保证）；
-    let moved = src.move_items_to_buff(dst);
-    assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
-    assert_eq!(src.least_count(), 0, "源段必须被全部消费");
-    for (i, m) in dst[..moved].iter().enumerate() {
-        assert_eq!(
-            unsafe { m.assume_init_read() },
-            expect[i],
-            "第 {} 个元素",
-            i
-        );
-    }
-    moved
-}
-
-/// 泛型测试：`TrBuffSegmMut::move_items_from_buff` 的 trait 默认实现。
-///
-/// 先用 `expect` 填充 `src` 缓冲，再整体搬进 `dst` 段；`dst` 的内容由调用方
-/// 在底层存储上校验。
-///
-/// ## Safety
-///
-/// 与 `move_items_from_buff` 相同：`src` 中被搬走的元素按位拷贝、不再被 drop；
-/// 调用方需保证 `T` 无需要 drop 的资源。
-pub unsafe fn test_move_items_from_buff<'seg, T, D>(
-    dst: &mut D,
-    src: &mut [MaybeUninit<T>],
-    expect: &[T],
-) -> usize
-where
-    D: TrBuffSegmMut<'seg, T>,
-    T: Copy + PartialEq + Debug,
-{
-    assert!(src.len() >= expect.len(), "源缓冲必须足以容纳全部元素");
-    // 填充源缓冲；
-    for (i, m) in src[..expect.len()].iter_mut().enumerate() {
-        *m = MaybeUninit::new(expect[i]);
-    }
-    // SAFETY: 测试数据为无需 drop 的简单类型（调用方保证）；
-    let moved = dst.move_items_from_buff(src);
+    let moved = dst.move_items_from(src);
     assert_eq!(moved, expect.len(), "搬移数量必须等于期望数量");
     assert_eq!(
         dst.least_count(),
@@ -312,5 +256,66 @@ impl TrOutput<u8> for TestOutput {
             data.push(unsafe { m.assume_init_read() });
         }
         ReadySegm::new(SomeOf::new_left(n))
+    }
+}
+
+#[cfg(test)]
+mod tests_ {
+    use core::{mem::MaybeUninit, pin::Pin};
+
+    use abs_buff::buffer::{SegmMut, SegmReclaim, SegmRef};
+
+    use super::{read_initialized, test_move_items_from, test_move_items_to};
+
+    /// 验证 testkit 的两个 `move_items_*` 断言函数能在真实段类型上工作。
+    /// Verify that the testkit's two `move_items_*` assertion helpers work on
+    /// real segment types.
+    ///
+    /// - 测试目标 / Goal：`test_move_items_to` 与 `test_move_items_from` 在
+    ///   `SegmRef` / `SegmMut` 上完成全量搬运并通过内部断言。 / The two
+    ///   helpers perform a full move on `SegmRef` / `SegmMut` and pass their
+    ///   internal assertions.
+    /// - 测试手段 / Method：用 3 字节数据分别构造源段与目标段，先调用
+    ///   `test_move_items_to`，再调用 `test_move_items_from`。 / Build 3-byte
+    ///   source/target segments and call `test_move_items_to` followed by
+    ///   `test_move_items_from`.
+    /// - 判定标准 / Criteria：两次都返回 3，目标缓冲分别变成 `[1, 2, 3]` 与
+    ///   `[4, 5, 6]`。 / Both calls return 3 and the target buffers become
+    ///   `[1, 2, 3]` and `[4, 5, 6]` respectively.
+    #[test]
+    fn testkit_move_items_helpers_on_segments() {
+        // test_move_items_to
+        let data = [1u8, 2, 3];
+        let mut src_off = 0usize;
+        let mut src = SegmRef::new(&data, SegmReclaim::new(Pin::new(&mut src_off)));
+        let mut dst_buf = [MaybeUninit::<u8>::uninit(); 3];
+        let mut dst_off = 0usize;
+        let mut dst = SegmMut::new(
+            &mut dst_buf,
+            SegmReclaim::new(Pin::new(&mut dst_off)),
+        );
+        assert_eq!(test_move_items_to(&mut src, &mut dst, &[1, 2, 3]), 3);
+        drop(dst);
+        assert_eq!(read_initialized(&dst_buf, 3), vec![1, 2, 3]);
+
+        // test_move_items_from
+        let data_from = [4u8, 5, 6];
+        let mut src_from_off = 0usize;
+        let mut src_from = SegmRef::new(
+            &data_from,
+            SegmReclaim::new(Pin::new(&mut src_from_off)),
+        );
+        let mut dst_from_buf = [MaybeUninit::<u8>::uninit(); 3];
+        let mut dst_from_off = 0usize;
+        let mut dst_from = SegmMut::new(
+            &mut dst_from_buf,
+            SegmReclaim::new(Pin::new(&mut dst_from_off)),
+        );
+        assert_eq!(
+            test_move_items_from(&mut src_from, &mut dst_from, &[4, 5, 6]),
+            3
+        );
+        drop(dst_from);
+        assert_eq!(read_initialized(&dst_from_buf, 3), vec![4, 5, 6]);
     }
 }

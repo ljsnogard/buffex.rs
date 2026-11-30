@@ -8,7 +8,7 @@
 //! ## 消费语义提醒
 //!
 //! * `iter_slices()` 只是窥视，不推进消费——本模块不用它；
-//! * `move_items_to_buff` / `move_items_from_as_buff` 搬出多少就消费多少，
+//! * `move_items_to` / `move_items_from` 搬出多少就消费多少，
 //!   段 drop 时按该量提交；
 //! * 出向「段 drop」只代表提交进环，不代表送达设备：`Send` 侧收尾必须
 //!   `flush_async` / `close_async`（见两个对端二进制）。
@@ -17,7 +17,7 @@ use core::mem::MaybeUninit;
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView},
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
 use buffex::{
     ring::{ConsumerError, ProducerError},
@@ -68,7 +68,7 @@ impl std::error::Error for PumpError {}
 
 /// 把 `payload` 全部写进写端。
 ///
-/// 每次借段、`move_items_from_as_buff` 搬一部分、drop 段提交，直到整段写完。
+/// 每次借段、`move_items_from` 搬一部分、drop 段提交，直到整段写完。
 /// 段可以小于 `payload`（环容量小于负载时必然如此），因此循环天然处理部分搬运。
 ///
 /// # Errors
@@ -79,7 +79,7 @@ where
     T: TrBuffWrite<u8>
         + TrBuffTryWrite<u8, Err = ProducerError<usize>>
         + Unpin,
-    for<'s> T::SegmMut<'s>: TrBuffSegmMut<'s, u8>,
+    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
 {
     let mut off = 0usize;
     while off < payload.len() {
@@ -96,7 +96,7 @@ where
             });
         }
         let mut segm = some.pick_left().ok_or(PumpError::ZeroMove)?;
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         // 段在这里 drop：按已写入量提交进环，唤醒等待的读端。
         drop(segm);
         if moved == 0 {
@@ -138,7 +138,7 @@ impl Staging {
     /// 取最近一次 [`Staging::pull`] 搬入的前 `n` 个字节（`n` 会被夹到容量内）。
     pub fn bytes(&self, n: usize) -> &[u8] {
         let n = n.min(self.buf_.len());
-        // SAFETY: `pull` 通过 `move_items_to_buff` 初始化了前 `n` 个元素；
+        // SAFETY: `pull` 通过 `move_items_to` 初始化了前 `n` 个元素；
         // `MaybeUninit<u8>` 与 `u8` 同布局，且 `u8` 没有无效位模式。
         unsafe { core::slice::from_raw_parts(self.buf_.as_ptr().cast::<u8>(), n) }
     }
@@ -157,7 +157,7 @@ impl Staging {
         R: TrBuffRead<u8>
             + TrBuffTryRead<u8, Err = ConsumerError<usize>>
             + Unpin,
-        for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+        for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
     {
         let want = want.max(1);
         if self.buf_.len() < want {
@@ -177,7 +177,7 @@ impl Staging {
             }
             let mut segm = some.pick_left().ok_or(PumpError::ZeroMove)?;
             let now = segm.least_count().min(self.buf_.len());
-            let moved = segm.move_items_to_buff(&mut self.buf_[..now]);
+            let moved = segm.move_items_to(&mut self.buf_[..now]);
             // 段在这里 drop：按已搬出量提交，唤醒等待的生产端。
             drop(segm);
             if moved == 0 {
@@ -207,7 +207,7 @@ where
     R: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
 {
     let mut got = 0u64;
     while got < want {
@@ -241,7 +241,7 @@ where
     R: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
     F: FnMut(&[u8]),
 {
     let mut got = 0u64;
@@ -271,7 +271,7 @@ where
     R: TrBuffRead<u8>
         + TrBuffTryRead<u8, Err = ConsumerError<usize>>
         + Unpin,
-    for<'s> R::SegmRef<'s>: TrBuffSegmRef<'s, u8>,
+    for<'s> R::SegmRef<'s>: TrSegmRef<'s, u8>,
 {
     let mut buf: Vec<u8> = Vec::with_capacity(crate::proto::HEADER_LEN);
     let got = read_exact_into(rx, staging, crate::proto::HEADER_LEN as u64, &mut buf).await?;

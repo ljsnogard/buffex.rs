@@ -25,7 +25,6 @@ use buffex::x_deps::abs_buff;
 
 use abs_buff::{
     Demand,
-    buffer::TrBuffSegmMut,
 };
 use buffex_tokio_adapt::{BuffWrite, DefaultAllocConfig};
 
@@ -169,7 +168,7 @@ where
         let demand = Demand::at_least(1);
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("应能借出写段");
-        let moved = segm.move_items_from_as_buff(&payload[off..]);
+        let moved = segm.move_items_from(&payload[off..]);
         assert!(moved > 0, "借出的写段不应为空");
         off += moved;
         drop(segm);

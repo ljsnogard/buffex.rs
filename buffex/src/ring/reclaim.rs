@@ -7,7 +7,7 @@
 //! 表达"只有一段连续空间"或"拥有两段连续空间"两种可能性，把两段物理空间
 //! 视作**逻辑上的一段**——这样生产者 / 消费者可以一次性拿到跨末端的全部空间。
 //!
-//! 这些类型同样实现 `TrBuffSegmRef` / `TrBuffSegmMut`，因此 abs_buff 的管道
+//! 这些类型同样实现 `TrSegmRef` / `TrSegmMut`，因此 abs_buff 的管道
 //! 机制（PipeJoin）可以直接使用；`as_segm_ref` / `as_segm_mut` 每次交出
 //! 当前物理段的一个子段，父段的 offset 在子段 drop 时累计，段整体 drop 时
 //! 按已消费量提交给核心（逐段回收粒度）。
@@ -36,7 +36,7 @@ use abs_buff::{
     Demand,
     buffer::{
         SegmMut, SegmReclaim, SegmRef,
-        TrBuffSegmMut, TrBuffSegmRef, TrBuffSegmView, TrReclaim,
+        TrSegmMut, TrSegmRef, TrSegmView, TrReclaim,
     }
 };
 
@@ -206,7 +206,7 @@ pub type ChildReclaim<'a> = SegmReclaim<'a>;
 
 /// 环形核心专用写段：两段物理空间视作逻辑上的一段（见模块文档）。
 ///
-/// drop 时把已消费量经 `R`（通常是 [`WriterReclaim`]）提交给核心，推进写位置
+/// drop 时把已消费量经 `R`（通常是 [`Reclaim`]）提交给核心，推进写位置
 /// 并触发消费端 hook。
 pub struct ReclSliceMut<'a, T, R>
 where
@@ -290,14 +290,34 @@ where
         Option::Some(SegmMut::new(slice, reclaim))
     }
 
-    /// See `TrBuffSegmMut::move_items_from_buff`.
+    /// 把已初始化的 `src` 按序搬入本写段。
+    ///
+    /// 返回实际搬入的元素数；段被写满或 `src` 耗尽即停止。
+    #[inline]
+    pub fn move_items_from(&mut self, src: &[T]) -> usize
+    where
+        T: Copy,
+    {
+        TrSegmMut::move_items_from(self, src)
+    }
+
+    /// 兼容旧名：把 `MaybeUninit` 槽位按位搬入本写段。
     ///
     /// ## Safety
     ///
-    /// - See `TrBuffSegmMut::move_items_from_buff`
+    /// 搬移为位拷贝，`src` 中被搬走的槽位不再由本段负责；调用方需保证其
+    /// 生命周期与 drop 责任被正确处理。新代码应优先使用
+    /// [`Self::move_items_from`]。
     #[inline]
     pub fn move_items_from_buff(&mut self, src: &[MaybeUninit<T>]) -> usize {
-        TrBuffSegmMut::move_items_from_buff(self, src)
+        let mut c = 0usize;
+        while self.least_count() > 0 && c < src.len() {
+            let mut segm = self.as_segm_mut();
+            // SAFETY: 源与目标都是 `MaybeUninit<T>` 槽位，位拷贝不会提前
+            // 假定任何槽位已初始化。
+            c += unsafe { segm.move_items_from_buff(&src[c..]) };
+        }
+        c
     }
 }
 
@@ -313,7 +333,7 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmView for ReclSliceMut<'a, T, R>
+impl<'a, T, R> TrSegmView for ReclSliceMut<'a, T, R>
 where
     R: TrReclaim,
 {
@@ -347,20 +367,19 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmMut<'a, T> for ReclSliceMut<'a, T, R>
+impl<'a, T, R> TrSegmMut<'a, T> for ReclSliceMut<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaimer<'f> = ChildReclaim<'f> where Self: 'f;
+    type Reclaim<'f> = ChildReclaim<'f> where Self: 'f;
 
-    type TakeSegmMut<'f>
-        = Option<SegmMut<'f, T, ChildReclaim<'f>>>
+    type TakeSegmMut<'f> = Option<SegmMut<'f, T, ChildReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
 
     #[inline]
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
         ReclSliceMut::as_segm_mut(self)
     }
 
@@ -379,7 +398,7 @@ where
 
 /// 环形核心专用读段（窥视段是同一类型、只是 drop 时不提交）。
 ///
-/// drop 时把已消费量经 `R`（通常是 [`ReaderReclaim`]）提交给核心，推进读位置
+/// drop 时把已消费量经 `R`（通常是 [`Reclaim`]）提交给核心，推进读位置
 /// 并触发生产端 hook。
 pub struct ReclSliceRef<'a, T, R>
 where
@@ -458,13 +477,23 @@ where
         SegmRef::new(slice, reclaim)
     }
 
-    /// See [abs_buff::buffer::TrBuffSegmRef::move_items_to_buff]
+    /// 把本读段剩余的元素按序搬入 `dst`（目标为未初始化槽位）。
+    ///
+    /// 返回实际搬出的元素数；段被取空或 `dst` 填满即停止。
+    #[inline]
+    pub fn move_items_to(&mut self, dst: &mut [MaybeUninit<T>]) -> usize {
+        TrSegmRef::move_items_to(self, dst)
+    }
+
+    /// 兼容旧名：语义与 [`Self::move_items_to`] 相同。
     ///
     /// ## Safety
     ///
-    /// - See [abs_buff::buffer::TrBuffSegmRef::move_items_to_buff]
+    /// 保留 `unsafe` 仅为兼容旧调用方；新代码可直接使用安全的
+    /// [`Self::move_items_to`]。
+    #[inline]
     pub unsafe fn move_items_to_buff(&mut self, dst: &mut [MaybeUninit<T>]) -> usize {
-        TrBuffSegmRef::move_items_to_buff(self, dst)
+        self.move_items_to(dst)
     }
 }
 
@@ -480,16 +509,14 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmView for ReclSliceRef<'a, T, R>
+impl<'a, T, R> TrSegmView for ReclSliceRef<'a, T, R>
 where
     R: TrReclaim,
 {
-    type SlicesIter<'f>
-        = core::iter::Filter<
-            core::array::IntoIter<&'f [T], 2>,
-            fn(&&'f [T]) -> bool,
-        >
-    where
+    type SlicesIter<'f> = core::iter::Filter<
+        core::array::IntoIter<&'f [T], 2>,
+        fn(&&'f [T]) -> bool,
+    > where
         Self: 'f,
         T: 'f;
     type Item = T;
@@ -514,20 +541,19 @@ where
     }
 }
 
-impl<'a, T, R> TrBuffSegmRef<'a, T> for ReclSliceRef<'a, T, R>
+impl<'a, T, R> TrSegmRef<'a, T> for ReclSliceRef<'a, T, R>
 where
     R: TrReclaim,
 {
-    type Reclaimer<'f> = ChildReclaim<'f> where Self: 'f;
+    type Reclaim<'f> = ChildReclaim<'f> where Self: 'f;
 
-    type TakeSegmRef<'f>
-        = Option<SegmRef<'f, T, ChildReclaim<'f>>>
+    type TakeSegmRef<'f> = Option<SegmRef<'f, T, ChildReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
 
     #[inline]
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaimer<'f>> {
+    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
         ReclSliceRef::as_segm_ref(self)
     }
 

@@ -96,7 +96,7 @@
 //! .expect("容量须在 ring 允许范围内");
 //! let demand = Demand::at_least(1);
 //! let some = rx.read_async(&demand).await;
-//! // ……消费借到的段（`move_items_to_buff` / `move_items_into_output_async`）……
+//! // ……消费借到的段（`move_items_to` / `move_items_into_output_async`）……
 //! drop(some);
 //!
 //! // 出向：调用方 → 环 → 设备。
@@ -115,7 +115,7 @@
 //! # 消费与收尾语义
 //!
 //! * `iter_slices()` 是**窥视**：给出 `&[u8]`，既不推进段内已消费量，drop 段时也不提交；
-//! * `move_items_to_buff` / `move_items_into_output_async` **搬出多少就消费多少**；
+//! * `move_items_to` / `move_items_into_output_async` **搬出多少就消费多少**；
 //! * 出向还有一层：**段 drop 只是提交进环**，不等于已经写进设备；收尾必须 await
 //!   [`BuffWrite::flush_async`]（等环被泵取空）或 [`BuffWrite::close_async`]
 //!   （排空 + `close`）。

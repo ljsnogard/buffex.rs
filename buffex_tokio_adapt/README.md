@@ -125,7 +125,7 @@ let mut rx = BuffRead::<_, DefaultAllocatorConfig>::try_new(
 .expect("容量合法");
 let demand = Demand::at_least(1);
 let some = rx.read_async(&demand).await;
-// ……消费借到的段（move_items_to_buff / move_items_into_output_async）……
+// ……消费借到的段（move_items_to / move_items_into_output_async）……
 
 // 出向：调用方 → 环 → 设备。
 let mut tx = BuffWrite::<_, DefaultAllocatorConfig>::try_new(
@@ -143,7 +143,7 @@ tx.close_async().await.expect("写方向应正常关闭");
 **1. 窥视不等于消费。** `buffex` 的段有两种视图：
 
 - `iter_slices()` 是**窥视**：给出 `&[u8]`，既不推进段内已消费量，drop 段时也不提交；
-- `move_items_to_buff` / `move_items_into_output_async` **搬出多少就消费多少**，
+- `move_items_to` / `move_items_into_output_async` **搬出多少就消费多少**，
   drop 段时按该量推进位置。
 
 **2. 写段 drop 只是提交进环。** 它**不代表已经写进设备**；调用方收尾时必须 await

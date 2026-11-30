@@ -42,7 +42,7 @@ use compio::{io::AsyncWrite, runtime::JoinHandle};
 use abs_buff::{
     Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite,
     buffer::TrProducerState,
-    buffer::TrBuffSegmRef,
+    buffer::TrSegmRef,
     error::WriteErrTag,
     gen_may_cancel_future,
     x_deps::{abs_cancel, anylr},
@@ -278,7 +278,7 @@ where
     #[inline]
     fn try_write<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         // 委托给环：向设备搬运的进度由后台泵负责，这里只管借段。
         self.tx_.try_write(demand)
@@ -292,8 +292,7 @@ where
     S: Borrow<Ring<RingBufOf<C>, u8>> + 'static,
 {
     /// 直接复用 ring 生成的 future（见 `BuffRead::ReadAsync` 的说明）。
-    type WriteAsync<'f>
-        = RingWriteAsync<'f, 'f, RingBufOf<C>, u8>
+    type WriteAsync<'f> = RingWriteAsync<'f, 'f, RingBufOf<C>, u8>
     where
         Self: 'f;
 
@@ -415,7 +414,7 @@ async fn write_pump_<W, C, S>(
         // 注意：段要握到设备写完为止——`move_items_into_output_async` 只推进段内偏移，
         // 真正的 `advance_read` 发生在 `drop(segm)`，`flush_async` 的判据依赖这一点。
         let moved = segm
-            .move_items_into_output_async(&mut output, &Demand::at_least(1))
+            .move_items_into_output_async(&mut output)
             .await;
         drop(segm);
         match moved.into_inner() {

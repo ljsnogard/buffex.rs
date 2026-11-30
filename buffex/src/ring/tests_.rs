@@ -54,7 +54,7 @@ use std::{
 
 use abs_buff::{
     Demand,
-    buffer::{TrBuffSegmMut, TrConsumerState, TrProducerState, TrReclaim},
+    buffer::{TrConsumerState, TrProducerState, TrReclaim},
     x_deps::abs_cancel::{CancelledToken, TrMayCancel, TrCancellationToken},
 };
 
@@ -92,7 +92,7 @@ fn new_ring_(capacity: usize) -> TestRing {
 async fn fill_bytes_(ring: &mut TestRing, demand: &Demand<usize>, data: &[u8]) -> usize {
     let some = ring.write_async(demand).await;
     let mut segm = some.pick_left().expect("应能借出写段");
-    let moved = segm.move_items_from_as_buff(data);
+    let moved = segm.move_items_from(data);
     drop(segm); // 提交：按已写入量推进写位置
     moved
 }
@@ -115,7 +115,7 @@ where
 
     let mut staging = Vec::<MaybeUninit<u8>>::with_capacity(len);
     staging.resize(len, MaybeUninit::uninit());
-    let moved = unsafe { segm.move_items_to_buff(&mut staging) };
+    let moved = segm.move_items_to(&mut staging);
     assert_eq!(moved, len, "应恰好取出 len 个元素");
 
     // SAFETY: 上面已把前 `len` 个 `MaybeUninit<u8>` 初始化；`u8` 为位拷贝且无 drop 资源。
@@ -129,7 +129,7 @@ where
 async fn tx_write_(tx: &mut TestWriter<'_>, demand: &Demand<usize>, data: &[u8]) -> usize {
     let some = tx.write_async(demand).await;
     let mut segm = some.pick_left().expect("应能借出写段");
-    let moved = segm.move_items_from_as_buff(data);
+    let moved = segm.move_items_from(data);
     drop(segm); // 提交：推进写位置并触发消费端事件
     moved
 }
@@ -214,7 +214,7 @@ async fn smoke_test_sync_() {
         let mut w_segm = w_x.pick_left().unwrap();
 
         let msg = [1u8, 2u8, 4u8, 16u8];
-        w_segm.move_items_from_as_buff(&msg);
+        w_segm.move_items_from(&msg);
     }
     {
         let r_demand = Demand::no_more_than(BUFF_SIZE);
@@ -222,7 +222,7 @@ async fn smoke_test_sync_() {
         let mut r_segm = r_x.pick_left().unwrap();
 
         let mut msg = [MaybeUninit::<u8>::uninit(); BUFF_SIZE];
-        let size = unsafe { r_segm.move_items_to_buff(&mut msg) };
+        let size = r_segm.move_items_to(&mut msg);
 
         let vec: Vec<u8> = msg
             .iter()
@@ -251,7 +251,7 @@ async fn smoke_test_async_() {
         let mut w_segm = w_x.pick_left().unwrap();
 
         let msg = [1u8, 2u8, 4u8, 16u8];
-        w_segm.move_items_from_as_buff(&msg);
+        w_segm.move_items_from(&msg);
     }
     {
         let r_demand = Demand::no_more_than(BUFF_SIZE);
@@ -259,7 +259,7 @@ async fn smoke_test_async_() {
         let mut r_segm = r_x.pick_left().unwrap();
 
         let mut msg = [MaybeUninit::<u8>::uninit(); BUFF_SIZE];
-        let size = unsafe { r_segm.move_items_to_buff(&mut msg) };
+        let size = r_segm.move_items_to(&mut msg);
 
         let vec: Vec<u8> = msg
             .iter()
@@ -491,7 +491,7 @@ async fn capacity_one_respects_demand_bounds_() {
                 .pick_left()
                 .expect("空环上这些 demand 都应能借出写段");
             assert_eq!(segm.least_count(), 1usize, "容量 1 的环一次只借得出 1 格");
-            assert_eq!(segm.move_items_from_as_buff(&[1u8]), 1usize);
+            assert_eq!(segm.move_items_from(&[1u8]), 1usize);
         }
         // 每次写完都读空，保证下一次借写段时环是空的。
         let take = Demand::exactly(1);
@@ -606,7 +606,7 @@ async fn wrap_around_two_pieces_() {
     let mut segm = some.pick_left().expect("跨末端也应一次借出全部 4 格");
     let lens: Vec<usize> = segm.iter_slices_mut().map(|s| s.len()).collect();
     assert_eq!(lens, vec![2, 2], "跨末端写段应拆成 [3,5) 与 [0,2)");
-    assert_eq!(segm.move_items_from_as_buff(&[10u8, 11, 12]), 3);
+    assert_eq!(segm.move_items_from(&[10u8, 11, 12]), 3);
     drop(segm);
     assert_eq!(ring.data_size(), 4, "写入 3 个后应共有 4 个可读元素");
 
@@ -665,7 +665,7 @@ async fn async_write_read_roundtrip_() {
         let demand = Demand::at_least(3);
         let some = ring.write_async(&demand).await;
         let mut segm = some.pick_left().expect("空环应可写");
-        assert_eq!(segm.move_items_from_as_buff(&[1u8, 2, 3]), 3);
+        assert_eq!(segm.move_items_from(&[1u8, 2, 3]), 3);
     }
     assert_eq!(ring.data_size(), 3, "异步写提交后应有 3 个可读元素");
 
@@ -787,7 +787,7 @@ async fn split_tx_rx_roundtrip_() {
     {
         let demand = Demand::at_least(3);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[1u8, 2, 3]), 3);
+        assert_eq!(segm.move_items_from(&[1u8, 2, 3]), 3);
     }
     assert_eq!(rx.consumer_state(), Some((3, false)), "读端应看到 3 个可读元素");
     assert_eq!(tx.producer_state(), Some((5, false)), "写端应看到 5 格可写空间");
@@ -820,7 +820,7 @@ async fn read_async_wakes_on_write_() {
     let write = async {
         let demand = Demand::at_least(3);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[7u8, 8, 9]), 3);
+        assert_eq!(segm.move_items_from(&[7u8, 8, 9]), 3);
     };
     futures_util::join!(read, write);
 }
@@ -838,7 +838,7 @@ async fn write_async_wakes_on_read_() {
     {
         let demand = Demand::at_least(4);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[1u8, 2, 3, 4]), 4);
+        assert_eq!(segm.move_items_from(&[1u8, 2, 3, 4]), 4);
     }
 
     let write = async {
@@ -846,7 +846,7 @@ async fn write_async_wakes_on_read_() {
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("读走 1 格后写等待应被唤醒");
         assert_eq!(segm.least_count(), 1, "读走 1 格后应恰好可写 1 格");
-        assert_eq!(segm.move_items_from_as_buff(&[9u8]), 1);
+        assert_eq!(segm.move_items_from(&[9u8]), 1);
     };
     let read = async {
         let demand = Demand::no_more_than(1);
@@ -985,7 +985,7 @@ async fn writer_woken_only_when_enough_free_space_() {
     {
         let demand = Demand::at_least(4);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[1u8, 2, 3, 4]), 4);
+        assert_eq!(segm.move_items_from(&[1u8, 2, 3, 4]), 4);
     }
 
     let token = BudgetToken::new(64);
@@ -1003,7 +1003,7 @@ async fn writer_woken_only_when_enough_free_space_() {
                 token.checks()
             )
         });
-        assert_eq!(segm.move_items_from_as_buff(&[9u8, 9, 9]), 3);
+        assert_eq!(segm.move_items_from(&[9u8, 9, 9]), 3);
     };
     let read = async {
         // 只取走 1 格：不是写者需要的 3 格。
@@ -1067,7 +1067,7 @@ async fn close_producer_delivers_remaining_then_closing_() {
     {
         let demand = Demand::at_least(3);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[5u8, 6, 7]), 3);
+        assert_eq!(segm.move_items_from(&[5u8, 6, 7]), 3);
     }
     tx.close();
 
@@ -1099,7 +1099,7 @@ async fn close_consumer_wakes_parked_producer_() {
     {
         let demand = Demand::at_least(4);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[1u8, 2, 3, 4]), 4);
+        assert_eq!(segm.move_items_from(&[1u8, 2, 3, 4]), 4);
     }
 
     let write = async {
@@ -1177,7 +1177,7 @@ async fn eof_exception_returns_partial_under_min_demand_() {
     {
         let demand = Demand::at_least(2);
         let mut segm = tx.try_write(&demand).pick_left().expect("应能借出写段");
-        assert_eq!(segm.move_items_from_as_buff(&[1u8, 2]), 2);
+        assert_eq!(segm.move_items_from(&[1u8, 2]), 2);
     }
 
     // 未关闭：不足下限 ⇒ Drained，不交出这 2 个元素。
@@ -1273,7 +1273,7 @@ async fn stress_write_loop_(mut tx: StressWriter, rounds: usize, progress: Arc<A
         let some = tx.write_async(&demand).await;
         let mut segm = some.pick_left().expect("写端应能借出写段");
         assert_eq!(
-            segm.move_items_from_as_buff(&payload),
+            segm.move_items_from(&payload),
             STRESS_CHUNK,
             "写端应恰好搬入一轮的量"
         );
@@ -1418,4 +1418,50 @@ fn wakeup_stress_compio_() {
 
         run_stress_on_two_threads_("compio", attempt, write, read, done_w, done_r);
     }
+}
+
+/// 验证 `Ring` 本体实现 `TrBuffTryFlush` / `TrBuffFlush`。
+/// Verify that `Ring` itself implements `TrBuffTryFlush` / `TrBuffFlush`.
+///
+/// - 测试目标 / Goal：环本体的 `try_flush` 立即成功，`close` 转发
+///   `close_producer`，`flush_async` 立即就绪。 / The ring's `try_flush`
+///   succeeds immediately, `close` forwards to `close_producer`, and
+///   `flush_async` is ready immediately.
+/// - 测试手段 / Method：构造空环，依次调用 `try_flush`、`close`、
+///   `flush_async` 并 poll 一次。 / Build an empty ring, then call `try_flush`,
+///   `close` and `flush_async`, polling the latter once.
+/// - 判定标准 / Criteria：关闭前 `is_producer_closed()` 为 false，`close` 后为
+///   true，`flush_async` 一次 poll 即返回 `Ok(())`。 / `is_producer_closed()`
+///   is false before closing and true afterwards, and `flush_async` polls to
+///   `Ok(())` in one step.
+#[test]
+fn ring_implements_buff_flush() {
+    use core::{
+        future::Future,
+        pin::Pin,
+        task::{Context, Poll, Waker},
+    };
+
+    use abs_buff::{TrBuffFlush, TrBuffTryFlush};
+
+    let mut ring = new_ring_(8);
+    assert!(!ring.is_producer_closed(), "新环不应处于关闭状态");
+
+    ring.try_flush().expect("Ring::try_flush 应成功");
+    assert!(!ring.is_producer_closed(), "flush 不应改变关闭状态");
+
+    let mut fut = ring.flush_async();
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let polled = Pin::new(&mut fut).poll(&mut cx);
+    assert!(
+        matches!(polled, Poll::Ready(Result::Ok(()))),
+        "flush_async 应一次 poll 即成功"
+    );
+
+    ring.close().expect("Ring::close 应成功");
+    assert!(ring.is_producer_closed(), "close 后生产端应处于关闭状态");
+
+    // close 幂等：再次调用仍成功。
+    ring.close().expect("Ring::close 应幂等");
 }

@@ -4,7 +4,7 @@ use std::{io, string::ToString};
 
 use abs_buff::{
     Demand, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrBuffSegmMut, TrProducerState},
+    buffer::{TrSegmMut, TrProducerState},
     x_deps::abs_cancel,
 };
 use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};

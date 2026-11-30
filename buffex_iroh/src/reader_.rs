@@ -52,7 +52,7 @@ pub type StreamInputErr = TaggedError<io::Error, ReadErrTag>;
 /// 读端借出的段类型（内层环的读段）。
 ///
 /// 段只在**消费推进**时提交：`iter_slices` 只是窥视，
-/// `move_items_to_buff` / `move_items_into_output_async` 搬出多少才消费多少。
+/// `move_items_to` / `move_items_into_output_async` 搬出多少才消费多少。
 pub type IrohReaderSegmRef<'f> = RingSegmRef<'f, RingBufOf<DefaultAllocConfig>, u8>;
 
 /// 读端 [`TrBuffRead::read_async`] 的返回类型。
@@ -122,7 +122,7 @@ impl IrohReader {
     /// [`ConsumerError::Closing`]。
     pub fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<IrohReaderSegmRef<'f>, ConsumerError<usize>> {
         self.rx_.try_read(demand)
     }
@@ -151,30 +151,27 @@ impl TrConsumerState for IrohReader {
 }
 
 impl TrBuffTryRead<u8> for IrohReader {
-    type SegmRef<'f>
-        = IrohReaderSegmRef<'f>
-    where
-        Self: 'f;
+    type SegmRef<'f> = IrohReaderSegmRef<'f> where Self: 'f;
 
     type Err = ConsumerError<usize>;
 
     #[inline]
     fn try_read<'f>(
         &'f mut self,
-        demand: &'f Demand<usize>,
+        demand: &Demand<usize>,
     ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         IrohReader::try_read(self, demand)
     }
 }
 
 impl TrBuffRead<u8> for IrohReader {
-    type ReadAsync<'f>
-        = IrohReaderReadAsync<'f>
-    where
-        Self: 'f;
+    type ReadAsync<'f> = IrohReaderReadAsync<'f> where Self: 'f;
 
     #[inline]
-    fn read_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::ReadAsync<'f> {
+    fn read_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> Self::ReadAsync<'f> {
         IrohReader::read_async(self, demand)
     }
 }

@@ -90,12 +90,13 @@ where
                 .into_future();
             // 同 `AsStdRead`：用本地作用域驱动。
             let mut w_res = crate::block_on_::block_on_local_(fut);
-            if let Option::Some(segm) = w_res.as_mut().pick_left() {
-                // `as_segm_mut` yields the concrete `SegmMut` over the
+            if let Option::Some(segm) = w_res.as_mut().pick_left() &&
+                let Option::Some(mut child) = segm.first_segm_mut()
+            {
+                // `first_segm_mut` yields the concrete `SegmMut` over the
                 // remaining free items (the borrowed segment's buffer *is*
                 // the sink's own memory), on which the inherent clone
                 // primitive exists.
-                let mut child = segm.as_segm_mut();
                 let take = core::cmp::min(child.least_count(), buf_len - c);
                 // Clone (bitwise, for `u8`) the source bytes straight into
                 // the segment and advance the child's offset; the child's

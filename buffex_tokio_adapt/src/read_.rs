@@ -305,8 +305,10 @@ where
             let mut input = ReadAsInput::new(&mut self.core_.dev_);
             // `wait_input_` 只需要 1 个字节来解除 park，不能用会填满整段的
             // provided method；这里借一个覆盖整段的子段，改用带 `Demand` 的
-            // 单步方法。
-            let mut child = segm.as_segm_mut();
+            // 单步方法。`at_least(1)` 的写段不应为空，空段按“没等到数据”处理。
+            let Option::Some(mut child) = segm.first_segm_mut() else {
+                return false;
+            };
             child
                 .move_items_from_input_async(&mut input, &one)
                 .may_cancel_with(cancel.child_token())
@@ -339,10 +341,7 @@ where
 /// 设备适配器（`ReadAsInput`）把 IO 错误包成 `TaggedError<io::Error, ReadErrTag>`；
 /// `propagated_err()` 由 `abs_buff` 的 `TrErrorWrapper` 提供，能把内层错误原样取回。
 fn take_io_err_(
-    err: abs_buff_tokio_adapt::x_deps::abs_buff::error::TaggedError<
-        io::Error,
-        abs_buff::error::ReadErrTag,
-    >,
+    err: TaggedError<io::Error, abs_buff::error::ReadErrTag>,
 ) -> (io::Error, abs_buff::error::ReadErrTag) {
     let tag = err.tag();
     match TrErrorWrapper::propagated_err(err) {

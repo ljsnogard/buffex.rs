@@ -64,7 +64,7 @@ where
 /// 把 `src` 的全部剩余元素搬进 `dst`，校验搬移数量、两侧消费量与源内容；
 /// `dst` 的内容由调用方在底层存储上校验。
 ///
-/// 这里把 `dst` 借出的整段（`as_segm_mut`）作为目标传入，因此调用返回后
+/// 这里把 `dst` 借出的整段（`first_segm_mut`）作为目标传入，因此调用返回后
 /// `dst` 已经按子段 drop 时回收的消费量推进。
 pub fn test_move_items_to<'seg, T, S, D>(
     src: &mut S,
@@ -94,7 +94,7 @@ where
 /// 泛型测试：`TrSegmMut::move_items_from` 的 trait 默认实现
 /// （`test_move_items_to` 的镜像，从目标段一侧发起）。
 ///
-/// 这里把 `src` 借出的整段（`as_segm_ref`）作为源传入，因此调用返回后
+/// 这里把 `src` 借出的整段（`first_segm_ref`）作为源传入，因此调用返回后
 /// `src` 已经按子段 drop 时回收的消费量推进。
 pub fn test_move_items_from<'seg, T, S, D>(
     src: &'seg mut S,

@@ -540,10 +540,16 @@ impl<'a, T> TrSegmRef<'a, T> for SliceSegmRef<'a, T> {
         Option::Some(SegmRef::new(data, reclaim))
     }
 
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
-        let data = &self.source_[self.offset_..];
-        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
-        SegmRef::new(data, reclaim)
+    fn first_segm_ref<'f>(
+        &'f mut self,
+    ) -> Option<SegmRef<'f, T, Self::Reclaim<'f>>> {
+        if self.is_empty() {
+            Option::None
+        } else {
+            let data = &self.source_[self.offset_..];
+            let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+            Option::Some(SegmRef::new(data, reclaim))
+        }
     }
 }
 
@@ -618,10 +624,16 @@ impl<'a, T> TrSegmMut<'a, T> for SliceSegmMut<'a, T> {
         Self: 'f,
         T: 'f;
 
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
-        let data = &mut self.target_[self.offset_..];
-        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
-        SegmMut::new(data, reclaim)
+    fn first_segm_mut<'f>(
+        &'f mut self,
+    ) -> Option<SegmMut<'f, T, Self::Reclaim<'f>>> {
+        if self.is_empty() {
+            Option::None
+        } else {
+            let data = &mut self.target_[self.offset_..];
+            let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+            Option::Some(SegmMut::new(data, reclaim))
+        }
     }
 
     fn take_segm_mut<'f>(

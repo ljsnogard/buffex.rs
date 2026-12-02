@@ -1,8 +1,4 @@
-use std::{
-    io,
-    mem::MaybeUninit,
-    string::ToString,
-};
+use std::{io, string::ToString};
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead,
@@ -17,11 +13,12 @@ use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
 ///
 /// Each `read` call drains as much data as the source currently offers: the
 /// borrowed segment's buffer *is* the source's own memory, and the data is
-/// moved straight into the caller's `buf` through the segment's move
-/// primitive (`TrSegmRef::move_items_to`), which advances the segment's
-/// offset — so the source commits exactly the moved amount when the segment
-/// drops (the `abs_buff` per-piece reclaim granularity). Nothing is copied
-/// through an intermediate buffer.
+/// copied straight into the caller's `buf` through `ManualCommitSegmRef`'s
+/// `Deref` + `commit`, which advances the segment's offset — so the source
+/// commits exactly the copied amount when the segment drops (the `abs_buff`
+/// per-piece reclaim granularity). Because `u8: Copy`, the commit is the safe
+/// variant and no `MaybeUninit` reinterpretation of `buf` is needed. Nothing is
+/// copied through an intermediate buffer.
 ///
 /// The loop stops when `buf` is full, the source is drained (EOF), or the
 /// cancellation token is signalled. Following the std convention, an error
@@ -79,25 +76,33 @@ where
             // 里会被 tokio 直接拒绝，在 current_thread 运行时里同样不可用。
             let mut r_res = crate::block_on_::block_on_local_(read_fut);
             if let Option::Some(segm) = r_res.as_mut().pick_left() {
-                // `as_segm_ref` yields the concrete `SegmRef` over the
-                // remaining items (the borrowed segment's buffer *is* the
-                // source's own memory), on which the inherent move primitive
-                // exists. The remaining `buf` viewed as `MaybeUninit<u8>`
-                // (`&mut [u8]` has the same layout).
-                let mut child = segm.as_segm_ref();
-                let dst = unsafe {
-                    core::slice::from_raw_parts_mut(
-                        buf[c..].as_mut_ptr().cast::<MaybeUninit<u8>>(),
-                        buf_len - c,
-                    )
-                };
-                // `dst` 被独占借用整个搬移过程；搬移推进 child 的 offset，
-                // child drop 时推进父段 offset，父段 drop 时提交搬移量。
-                let moved = child.move_items_to(dst);
-                debug_assert!(moved <= buf_len - c);
-                c += moved;
-                if moved == 0 {
-                    // the segment yielded nothing; no progress possible now
+                let before = c;
+                // `first_segm_ref` 每次交出当前物理段。跨末端时这个循环会在
+                // 同一次 `read_async` 内依次搬完两段，与旧的 `move_items_to`
+                // 行为一致；`manual.commit` 负责按实际复制量推进段内偏移。
+                while c < buf_len {
+                    let Option::Some(child) = segm.first_segm_ref() else {
+                        break;
+                    };
+                    // `u8: Copy`，因此这里用的是安全的 `commit`：`Deref` 给出
+                    // 已初始化的 `&[u8]`，直接复制进调用方的 `buf` 即可，不必
+                    // 再把 `&mut [u8]` 用 unsafe 重解释成 `MaybeUninit` 切片。
+                    let manual = child.into_manual_commit();
+                    let n = core::cmp::min(manual.len(), buf_len - c);
+                    buf[c..c + n].copy_from_slice(&manual[..n]);
+                    let advanced = match manual.commit(n) {
+                        Result::Ok(advanced) => advanced,
+                        // `n` 已被 `manual.len()` 钳制，提交必然在界内。
+                        Result::Err(_) => {
+                            unreachable!("commit length is clamped to the segment length")
+                        }
+                    };
+                    // drop 推进父段 offset；父段 drop 时再提交给源。
+                    drop(advanced);
+                    c += n;
+                }
+                if c == before {
+                    // 借到的段为空：当前没有可搬的数据，让调用方稍后重试。
                     return Result::Ok(c);
                 }
             }

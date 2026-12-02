@@ -94,8 +94,9 @@ where
             .read_async(&demand)
             .may_cancel_with(cancel.child_token())
             .await;
-        if let Option::Some(src_segm) = x.as_mut().pick_left() {
-            let mut dst = segm.borrow_mut().as_segm_mut();
+        if let Option::Some(src_segm) = x.as_mut().pick_left() &&
+            let Option::Some(mut dst) = segm.borrow_mut().first_segm_mut()
+        {
             c += src_segm.move_items_to(&mut dst);
         }
         if let Option::Some(err) = x.pick_right() && err.err_tag().should_terminate() {

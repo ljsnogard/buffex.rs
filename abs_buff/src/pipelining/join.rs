@@ -105,9 +105,10 @@ where
                     .may_cancel_with(cancel.child_token())
                     .await;
 
-                if let Option::Some(tx_segm) = w_res.as_mut().pick_left() {
-                    let mut rx_child = rx_segm.as_segm_ref();
-                    let mut tx_child = tx_segm.as_segm_mut();
+                if let Option::Some(tx_segm) = w_res.as_mut().pick_left() &&
+                    let Option::Some(mut rx_child) = rx_segm.first_segm_ref() &&
+                    let Option::Some(mut tx_child) = tx_segm.first_segm_mut()
+                {
                     let copied = rx_child.move_items_to_segm(&mut tx_child);
                     c += copied;
                 }

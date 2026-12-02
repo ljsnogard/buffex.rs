@@ -69,7 +69,8 @@ where
         demand: &Demand<usize>,
     ) -> Self::TakeSegmRef<'f>;
 
-    /// Get the first part of contiguous memory as a child segment.
+    /// Get the first part of contiguous memory as a child segment. Or `None`
+    /// if a non-empty first segment is not available.
     ///
     /// To end the evaluation of recursive downcast from TrBuffSegmRef, this
     /// returns a `SegmRef<T>` that contains only one contiguous memory, and
@@ -77,7 +78,9 @@ where
     ///
     /// Moving items out of the segment will effectively reducing the length of
     /// super segment.
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>>;
+    fn first_segm_ref<'f>(
+        &'f mut self,
+    ) -> Option<SegmRef<'f, T, Self::Reclaim<'f>>>;
 
     // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
     // Provided methods
@@ -98,9 +101,9 @@ where
     {
         let mut target = target.into_segm_mut();
         let mut c = 0usize;
-        while self.least_count() > 0 && target.borrow_mut().least_count() > 0 {
-            let mut src_segm = self.as_segm_ref();
-            let mut dst_segm = target.borrow_mut().as_segm_mut();
+        while let Option::Some(mut src_segm) = self.first_segm_ref() &&
+            let Option::Some(mut dst_segm) = target.borrow_mut().first_segm_mut()
+        {
             c += src_segm.move_items_to_segm(&mut dst_segm);
         }
         c
@@ -119,6 +122,7 @@ where
     }
 }
 
+
 /// A buffer that its data is organized with one or more slices mut.
 pub trait TrSegmMut<'a, T>
 where
@@ -135,7 +139,8 @@ where
         demand: &Demand<usize>,
     ) -> Self::TakeSegmMut<'f>;
 
-    /// Get the first part of contiguous memory as a child segment.
+    /// Get the first part of contiguous memory as a child segment. Or `None`
+    /// if a non-empty first segment is not available.
     ///
     /// To end the evaluation of recursive downcast from TrBuffSegmRef, this
     /// returns a `SegmRef<T>` that contains only one contiguous memory, and
@@ -143,7 +148,9 @@ where
     ///
     /// Moving items into the segment will effectively reducing the length of
     /// super segment.
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>>;
+    fn first_segm_mut<'f>(
+        &'f mut self,
+    ) -> Option<SegmMut<'f, T, Self::Reclaim<'f>>>;
 
     // -- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
     // Provided methods
@@ -151,7 +158,7 @@ where
 
     /// Do a memory copy to the target `SegmMut<T>`.
     ///
-    /// This function heavily relies on `as_segm_mut` and `as_segm_ref` to
+    /// This function heavily relies on `first_segm_mut` and `first_segm_ref` to
     /// do the actual memory copying.
     fn move_items_from<'f, 't>(
         &'f mut self,
@@ -162,9 +169,9 @@ where
     {
         let mut source = source.into_segm_ref();
         let mut c = 0usize;
-        while self.least_count() > 0 && source.borrow_mut().least_count() > 0 {
-            let mut dst_segm = self.as_segm_mut();
-            let mut src_segm = source.borrow_mut().as_segm_ref();
+        while let Option::Some(mut dst_segm) = self.first_segm_mut() &&
+            let Option::Some(mut src_segm) = source.borrow_mut().first_segm_ref()
+        {
             c += dst_segm.move_items_from_segm(&mut src_segm);
         }
         c
@@ -286,10 +293,16 @@ where
         }
     }
 
-    pub fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, SegmReclaim<'f>> {
-        let buffer = &self.buffer_[self.offset_..];
-        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
-        SegmRef::new(buffer, reclaim)
+    pub fn first_segm_ref<'f>(
+        &'f mut self,
+    ) -> Option<SegmRef<'f, T, SegmReclaim<'f>>> {
+        if self.is_empty() {
+            Option::None
+        } else {
+            let buffer = &self.buffer_[self.offset_..];
+            let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+            Option::Some(SegmRef::new(buffer, reclaim))
+        }
     }
 
     /// Do a memory copy to the target `SegmMut<T>`.
@@ -488,10 +501,16 @@ where
         }
     }
 
-    pub fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, SegmReclaim<'f>> {
-        let buffer = &mut self.buffer_[self.offset_..];
-        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
-        SegmMut::new(buffer, reclaim)
+    pub fn first_segm_mut<'f>(
+        &'f mut self,
+    ) -> Option<SegmMut<'f, T, SegmReclaim<'f>>> {
+        if self.is_empty() {
+            Option::None
+        } else {
+            let buffer = &mut self.buffer_[self.offset_..];
+            let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+            Option::Some(SegmMut::new(buffer, reclaim))
+        }
     }
 
     /// Do a memory copy to the target `SegmMut<T>`.
@@ -678,8 +697,10 @@ where
     }
 
     #[inline]
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
-        SegmRef::as_segm_ref(self)
+    fn first_segm_ref<'f>(
+        &'f mut self,
+    ) -> Option<SegmRef<'f, T, Self::Reclaim<'f>>> {
+        SegmRef::first_segm_ref(self)
     }
 }
 
@@ -730,8 +751,10 @@ where
     }
 
     #[inline]
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
-        SegmMut::as_segm_mut(self)
+    fn first_segm_mut<'f>(
+        &'f mut self,
+    ) -> Option<SegmMut<'f, T, Self::Reclaim<'f>>> {
+        SegmMut::first_segm_mut(self)
     }
 }
 
@@ -1363,10 +1386,12 @@ where
     }
     let mut c = 0usize;
     loop {
-        if cancel.is_cancelled() || segm.is_empty() {
+        if cancel.is_cancelled() {
             break;
         }
-        let mut child_segm = segm.as_segm_mut();
+        let Option::Some(mut child_segm) = segm.first_segm_mut() else {
+            break;
+        };
         let move_demand = Demand::no_more_than(child_segm.least_count());
         let mv_res = child_segm
             .move_items_from_input_async(input, &move_demand)
@@ -1409,10 +1434,12 @@ where
     }
     let mut c = 0usize;
     loop {
-        if cancel.is_cancelled() || segm.is_empty() {
+        if cancel.is_cancelled() {
             break;
         }
-        let mut child_segm = segm.as_segm_ref();
+        let Option::Some(mut child_segm) = segm.first_segm_ref() else {
+            break;
+        };
         let move_demand = Demand::no_more_than(child_segm.least_count());
         let mv_res = child_segm
             .move_items_to_output_async(output, &move_demand)
@@ -1547,7 +1574,7 @@ mod tests_ {
     }
 
     #[test]
-    fn segm_ref_as_segm_ref_consume_next_is_next() {
+    fn segm_ref_first_segm_ref_consume_next_is_next() {
         const LEN: usize = 24;
         let mut data: Vec<u32> = (0..LEN as u32).collect();
         let mut consumed = 0usize;
@@ -1556,9 +1583,9 @@ mod tests_ {
             SegmReclaim::new(Pin::new(&mut consumed)),
         );
 
-        // Round 1: as_segm_ref borrows everything that is left; consume 16.
+        // Round 1: first_segm_ref borrows everything that is left; consume 16.
         {
-            let mut child = segm.as_segm_ref();
+            let mut child = segm.first_segm_ref().unwrap();
             assert_eq!(child.least_count(), LEN);
             let mut dst = [MaybeUninit::<u32>::uninit(); 16];
             let n = move_all(&mut child, &mut dst);
@@ -1574,7 +1601,7 @@ mod tests_ {
 
         // Round 2: the rest.
         {
-            let mut child = segm.as_segm_ref();
+            let mut child = segm.first_segm_ref().unwrap();
             assert_eq!(child.least_count(), LEN - 16);
             let mut dst = [MaybeUninit::<u32>::uninit(); 16];
             let n = move_all(&mut child, &mut dst);
@@ -1613,8 +1640,8 @@ mod tests_ {
             SegmReclaim::new(Pin::new(&mut dst1_consumed)),
         );
         {
-            let mut src_child = src.as_segm_ref();
-            let mut dst_child = dst1.as_segm_mut();
+            let mut src_child = src.first_segm_ref().unwrap();
+            let mut dst_child = dst1.first_segm_mut().unwrap();
             let n = src_child.move_items_to_segm(&mut dst_child);
             assert_eq!(n, 16);
             assert_eq!(src_child.least_count(), LEN - 16);
@@ -1629,8 +1656,8 @@ mod tests_ {
             SegmReclaim::new(Pin::new(&mut dst2_consumed)),
         );
         {
-            let mut src_child = src.as_segm_ref();
-            let mut dst_child = dst2.as_segm_mut();
+            let mut src_child = src.first_segm_ref().unwrap();
+            let mut dst_child = dst2.first_segm_mut().unwrap();
             let n = src_child.move_items_to_segm(&mut dst_child);
             assert_eq!(n, 16);
             assert_eq!(src_child.least_count(), LEN - 32);
@@ -1672,8 +1699,8 @@ mod tests_ {
         );
 
         {
-            let mut src_child = src.as_segm_ref();
-            let mut dst_child = dst.as_segm_mut();
+            let mut src_child = src.first_segm_ref().unwrap();
+            let mut dst_child = dst.first_segm_mut().unwrap();
             let n = dst_child.move_items_from_segm(&mut src_child);
             assert_eq!(n, 4);
             assert_eq!(src_child.least_count(), 0);
@@ -1705,7 +1732,7 @@ mod tests_ {
 
         // Cloning does NOT advance the source; the first 8 items land in dst.
         {
-            let src_child = src.as_segm_ref();
+            let src_child = src.first_segm_ref().unwrap();
             let mut dst_child = dst
                 .take_segm_mut(&Demand::no_more_than(8))
                 .expect("dst take must succeed");
@@ -1722,7 +1749,7 @@ mod tests_ {
 
         // Clone again: the same source content fills the remaining dst slots.
         {
-            let src_child = src.as_segm_ref();
+            let src_child = src.first_segm_ref().unwrap();
             let mut dst_child = dst
                 .take_segm_mut(&Demand::no_more_than(8))
                 .expect("dst take must succeed");
@@ -1814,7 +1841,7 @@ mod tests_ {
     }
 
     #[test]
-    fn segm_mut_as_segm_mut_write_next_is_next() {
+    fn segm_mut_first_segm_mut_write_next_is_next() {
         const LEN: usize = 16;
         let mut storage = [MaybeUninit::<u8>::uninit(); LEN];
         let mut consumed = 0usize;
@@ -1828,7 +1855,7 @@ mod tests_ {
         let src1: Vec<MaybeUninit<u8>> =
             (1..=6).map(MaybeUninit::new).collect();
         {
-            let mut child = segm.as_segm_mut();
+            let mut child = segm.first_segm_mut().unwrap();
             let n = unsafe { child.move_items_from_buff(&src1) };
             assert_eq!(n, 6);
             // The child's own view now starts at slot 6.
@@ -1841,7 +1868,7 @@ mod tests_ {
         let src2: Vec<MaybeUninit<u8>> =
             (7..=16).map(MaybeUninit::new).collect();
         {
-            let mut child = segm.as_segm_mut();
+            let mut child = segm.first_segm_mut().unwrap();
             let n = unsafe { child.move_items_from_buff(&src2) };
             assert_eq!(n, 10);
             assert_eq!(child.least_count(), 0);
@@ -2271,14 +2298,14 @@ mod tests_ {
         assert_eq!(counter.total_(), 4);
     }
 
-    /// 测试从 `SegmRef::as_segm_ref` 得到的子段转成手动提交包装后，提交量在
+    /// 测试从 `SegmRef::first_segm_ref` 得到的子段转成手动提交包装后，提交量在
     /// 子段 drop 时推进父段消费位置。
     ///
     /// Tests that manually committing on a child segment obtained from
-    /// `SegmRef::as_segm_ref` advances the parent position when the child is
+    /// `SegmRef::first_segm_ref` advances the parent position when the child is
     /// dropped.
     ///
-    /// - 手段：6 元素父段调用 `as_segm_ref` 得到子段，子段转成手动提交包装并
+    /// - 手段：6 元素父段调用 `first_segm_ref` 得到子段，子段转成手动提交包装并
     ///   `commit(2)`。
     /// - 判断：子段存活时父段 `least_count() == 4`，原子回收计数仍为 0；
     ///   子段 drop 后父段 `least_count() == 4`（位置已推进），父段 drop 后
@@ -2291,7 +2318,7 @@ mod tests_ {
         let mut segm = SegmRef::new(&data[..], counter.clone());
 
         {
-            let child = segm.as_segm_ref();
+            let child = segm.first_segm_ref().unwrap();
             let manual = child.into_manual_commit();
             assert_eq!(&manual[..], &data[..]);
 

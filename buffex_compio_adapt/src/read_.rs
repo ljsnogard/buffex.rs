@@ -344,13 +344,28 @@ async fn read_pump_<R, C, S>(
                 // 消费端已关闭（适配器被 drop）：泵没有继续搬运的意义。
                 return;
             };
-            let moved = segm.move_items_from_buff(&staged[off..n]);
+            // `first_segm_mut` 只交当前物理段；跨末端时下一轮循环再借一段。
+            let Some(child) = segm.first_segm_mut() else {
+                break;
+            };
+            let mut manual = child.into_manual_commit();
+            let take = core::cmp::min(manual.len(), n - off);
+            // `staged` 的前 `n` 个槽位已由设备读入并初始化；`MaybeUninit<u8>`
+            // 是 `Copy`，因此这里的按位复制是安全的，不需要
+            // `move_items_from_buff` 的 unsafe 位拷贝。
+            manual[..take].copy_from_slice(&staged[off..off + take]);
+            // SAFETY: 上一行已把前 `take` 个槽位全部初始化。
+            let advanced = match unsafe { manual.commit_unchecked(take) } {
+                Result::Ok(advanced) => advanced,
+                Result::Err(_) => {
+                    unreachable!("take is clamped to the segment length")
+                }
+            };
+            // drop 推进父段 offset；父段 drop 时再提交给环。
+            drop(advanced);
             // 段在这里 drop：按已写入量 advance_write，唤醒等待的读端。
             drop(segm);
-            if moved == 0 {
-                break;
-            }
-            off += moved;
+            off += take;
         }
     }
 }

@@ -8,7 +8,7 @@
 //! 视作**逻辑上的一段**——这样生产者 / 消费者可以一次性拿到跨末端的全部空间。
 //!
 //! 这些类型同样实现 `TrSegmRef` / `TrSegmMut`，因此 abs_buff 的管道
-//! 机制（PipeJoin）可以直接使用；`as_segm_ref` / `as_segm_mut` 每次交出
+//! 机制（PipeJoin）可以直接使用；`first_segm_ref` / `first_segm_mut` 每次交出
 //! 当前物理段的一个子段，父段的 offset 在子段 drop 时累计，段整体 drop 时
 //! 按已消费量提交给核心（逐段回收粒度）。
 //!
@@ -261,14 +261,18 @@ where
 
     /// 当前物理段的剩余部分作为一个 abs_buff 子段；子段 drop 时通过
     /// [`ChildReclaim`] 把其已消费量累计到父段的 `offset`。
-    pub fn as_segm_mut<'f>(
+    pub fn first_segm_mut<'f>(
         &'f mut self,
-    ) -> SegmMut<'f, T, ChildReclaim<'f>> {
-        // 直接借用 `self.pieces` 与 `self.offset`（不同字段，借用检查器
-        // 可判定互斥），与 abs_buff 内部 `SegmRef::as_segm_ref` 的做法一致。
-        let slice = self.pieces.current_mut(self.offset_);
-        let reclaim = ChildReclaim::new(Pin::new(&mut self.offset_));
-        SegmMut::new(slice, reclaim)
+    ) -> Option<SegmMut<'f, T, ChildReclaim<'f>>> {
+        if self.is_empty() {
+            Option::None
+        } else {
+            // 直接借用 `self.pieces` 与 `self.offset`（不同字段，借用检查器
+            // 可判定互斥），与 abs_buff 内部 `SegmRef::first_segm_ref` 的做法一致。
+            let slice = self.pieces.current_mut(self.offset_);
+            let reclaim = ChildReclaim::new(Pin::new(&mut self.offset_));
+            Option::Some(SegmMut::new(slice, reclaim))
+        }
     }
 
     pub fn take_segm_mut<'f>(
@@ -311,8 +315,7 @@ where
     #[inline]
     pub fn move_items_from_buff(&mut self, src: &[MaybeUninit<T>]) -> usize {
         let mut c = 0usize;
-        while self.least_count() > 0 && c < src.len() {
-            let mut segm = self.as_segm_mut();
+        while c < src.len() && let Option::Some(mut segm) = self.first_segm_mut() {
             // SAFETY: 源与目标都是 `MaybeUninit<T>` 槽位，位拷贝不会提前
             // 假定任何槽位已初始化。
             c += unsafe { segm.move_items_from_buff(&src[c..]) };
@@ -379,8 +382,10 @@ where
         T: 'f;
 
     #[inline]
-    fn as_segm_mut<'f>(&'f mut self) -> SegmMut<'f, T, Self::Reclaim<'f>> {
-        ReclSliceMut::as_segm_mut(self)
+    fn first_segm_mut<'f>(
+        &'f mut self,
+    ) -> Option<SegmMut<'f, T, Self::Reclaim<'f>>> {
+        ReclSliceMut::first_segm_mut(self)
     }
 
     #[inline]
@@ -471,10 +476,16 @@ where
     }
 
     /// 当前物理段的剩余部分作为一个 abs_buff 子段（同写段的设计）。
-    pub fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, ChildReclaim<'f>> {
-        let slice = self.pieces.current(self.offset_);
-        let reclaim = ChildReclaim::new(Pin::new(&mut self.offset_));
-        SegmRef::new(slice, reclaim)
+    pub fn first_segm_ref<'f>(
+        &'f mut self,
+    ) -> Option<SegmRef<'f, T, ChildReclaim<'f>>> {
+        if self.is_empty() {
+            Option::None
+        } else {
+            let slice = self.pieces.current(self.offset_);
+            let reclaim = ChildReclaim::new(Pin::new(&mut self.offset_));
+            Option::Some(SegmRef::new(slice, reclaim))
+        }
     }
 
     /// 把本读段剩余的元素按序搬入 `dst`（目标为未初始化槽位）。
@@ -553,8 +564,10 @@ where
         T: 'f;
 
     #[inline]
-    fn as_segm_ref<'f>(&'f mut self) -> SegmRef<'f, T, Self::Reclaim<'f>> {
-        ReclSliceRef::as_segm_ref(self)
+    fn first_segm_ref<'f>(
+        &'f mut self,
+    ) -> Option<SegmRef<'f, T, Self::Reclaim<'f>>> {
+        ReclSliceRef::first_segm_ref(self)
     }
 
     #[inline]

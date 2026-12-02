@@ -2,7 +2,7 @@ use core::{
     borrow::BorrowMut,
     cmp,
     mem::MaybeUninit,
-    ops::Try,
+    ops::{Deref, DerefMut, Try},
     pin::Pin,
     ptr,
     slice,
@@ -734,6 +734,110 @@ where
         SegmMut::as_segm_mut(self)
     }
 }
+
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// expose internal buffer for direct access
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 暴露 SegmRef 内部借用的切片，用于直接访问并手动提交消耗数量
+pub struct ManualCommitSegmRef<'a, T, R>(SegmRef<'a, T, R>)
+where
+    R: TrReclaim;
+
+/// 暴露 SegmRef 内部借用的切片，用于直接访问并手动提交消耗数量
+pub struct ManualCommitSegmMut<'a, T, R>(SegmMut<'a, T, R>)
+where
+    R: TrReclaim;
+
+impl<'a, T, R> ManualCommitSegmRef<'a, T, R>
+where
+    R: TrReclaim,
+{
+    pub const fn new(segm: SegmRef<'a, T, R>) -> Self {
+        ManualCommitSegmRef(segm)
+    }
+
+    pub fn commit(mut self, len: usize) -> Result<SegmRef<'a, T, R>, Self> {
+        if self.0.buffer_.len() - self.0.offset_ >= len {
+            self.0.offset_ += len;
+            Result::Ok(self.0)
+        } else {
+            Result::Err(self)
+        }
+    }
+}
+
+impl<'a, T, R> ManualCommitSegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    pub const fn new(segm: SegmMut<'a, T, R>) -> Self {
+        ManualCommitSegmMut(segm)
+    }
+
+    pub fn commit(mut self, len: usize) -> Result<SegmMut<'a, T, R>, Self> {
+        if self.0.buffer_.len() - self.0.offset_ >= len {
+            self.0.offset_ += len;
+            Result::Ok(self.0)
+        } else {
+            Result::Err(self)
+        }
+    }
+}
+
+impl<'a, T, R> Deref for ManualCommitSegmRef<'a, T, R>
+where
+    R: TrReclaim,
+{
+    type Target = [T];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.buffer_[self.0.offset_..]
+    }
+}
+
+impl<'a, T, R> Deref for ManualCommitSegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    type Target = [MaybeUninit<T>];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.buffer_[self.0.offset_..]
+    }
+}
+
+impl<'a, T, R> DerefMut for ManualCommitSegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.buffer_[self.0.offset_..]
+    }
+}
+
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// Convert SegmRef/SegmMut to CommittableSliceRef/Mut
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+impl<'a, T, R> SegmRef<'a, T, R>
+where
+    R: TrReclaim,
+{
+    pub fn into_manual_commit(self) -> ManualCommitSegmRef<'a, T, R> {
+        ManualCommitSegmRef::new(self)
+    }
+}
+
+impl<'a, T, R> SegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    pub fn into_manual_commit(self) -> ManualCommitSegmMut<'a, T, R> {
+        ManualCommitSegmMut(self)
+    }
+}
+
 
 #[gen_may_cancel_future(SegmRefOutput, pub, new(pub(crate)))]
 async fn segm_ref_output_async_<'a, 'f, TyData, TyRecl, TyOut, TyTok>(

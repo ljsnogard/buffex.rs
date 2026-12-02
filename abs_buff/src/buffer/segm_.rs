@@ -2,7 +2,7 @@ use core::{
     borrow::BorrowMut,
     cmp,
     mem::MaybeUninit,
-    ops::Try,
+    ops::{Deref, DerefMut, Try},
     pin::Pin,
     ptr,
     slice,
@@ -735,6 +735,499 @@ where
     }
 }
 
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// expose internal buffer for direct access
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 以「手动提交」方式访问 [`SegmRef`] 内部连续切片的只读包装。
+///
+/// 本类型通过 [`Deref`] 把段中**当前未被消费**的那一段连续内存整体暴露成
+/// `&[T]`，调用者可以把它直接交给任何只接受 `&[T]` 的接口（例如
+/// `std::io::Write::write`、`copy_from_slice`、校验函数等），再根据接口实际
+/// 处理的数量调用 [`commit`](ManualCommitSegmRef::commit)（`T: Copy`）或
+/// [`commit_unchecked`](ManualCommitSegmRef::commit_unchecked) 手动提交。
+///
+/// 与 [`SegmRef`] 自带的 `move_items_to_buff`、`take_segm_ref` 相比，本包装不
+/// 要求调用者预先知道要搬移多少，也不要求目标是一段 `MaybeUninit` 缓冲区：
+/// 「实际用了多少」由外部接口的返回值决定，**由调用者在拿到结果后告诉段**。
+///
+/// # 与 [`TrSegmView`] 的区别
+///
+/// 两个类型都能让调用者看到段内的数据，但契约完全不同：
+///
+/// | 能力 | [`TrSegmView`] | [`ManualCommitSegmRef`] |
+/// | --- | --- | --- |
+/// | 数据形态 | `iter_slices()` 逐段返回，可能有多段（如环形缓冲跨末端的两段） | `Deref` 返回**恰好一段**连续切片，因为底层 [`SegmRef`] 本身只含一段 |
+/// | 是否消费 | 从不消费，纯观察；`least_count()` 只读 | 提交方法（`commit` / `commit_unchecked`）会立即推进段内 `offset_`，把提交的部分视为已消费 |
+/// | 空段表示 | `iter_slices()` 返回 `None` | `Deref` 返回空切片 `&[]`（`Deref` 无法返回 `Option`） |
+/// | 适用场景 | 窥视、取多个不连续片段做校验/拼接 | 把连续切片交给外部 API，按实际处理量提交 |
+///
+/// 简言之：[`TrSegmView`] 是「看」，`ManualCommitSegmRef` 是「看并就地提交」。
+/// 需要只读窥视且不改变消费进度时请用 [`TrSegmView::iter_slices`]；需要把切片
+/// 直接借给外部接口并让外部接口决定消费量时用本类型。
+///
+/// # 正确使用方法
+///
+/// 1. 用 [`SegmRef::into_manual_commit`]（或 [`ManualCommitSegmRef::new`]）包装
+///    一个已有的 [`SegmRef`]；此步会按值消耗原段。
+/// 2. 通过 `Deref` 读取当前剩余切片。切片借用本包装，而提交方法会按值消耗
+///    包装，因此不能把切片跨提交保存。
+/// 3. 外部接口返回「实际处理了多少」后，提交这 `n` 个元素：
+///    - `T: Copy` 时用安全方法 [`commit`](ManualCommitSegmRef::commit)；
+///    - 其他 `T` 用 [`unsafe` 的 `commit_unchecked`](ManualCommitSegmRef::commit_unchecked)，
+///      并保证这 `n` 个元素已被移出/丢弃（或确定下游 [`TrReclaim`] 会负责
+///      drop）；否则源缓冲不会 drop 它们，造成泄漏。
+///
+///    两者成功时返回推进后的 [`SegmRef`]，失败则原样返回 `Self` 且不推进。
+/// 4. **提交不会立刻回写源缓冲**：和 [`SegmRef`] 一样，累计的消费量在段
+///    drop 时才通过 [`TrReclaim::reclaim`] 一次性上报。因此提交之后请
+///    继续使用或显式 `drop` 返回的 [`SegmRef`]。
+/// 5. `commit(n)` / `commit_unchecked(n)` 只表示「这 `n` 个元素已从源缓冲
+///    移出」，之后不能再通过本段读取它们；源缓冲是否复用这些槽位由下层缓冲
+///    实现决定。
+///
+/// # Examples
+///
+/// ```
+/// use core::pin::Pin;
+///
+/// use abs_buff::buffer::{SegmRef, SegmReclaim};
+///
+/// let data = [1u8, 2, 3, 4];
+/// let mut consumed = 0usize;
+/// let segm = SegmRef::new(
+///     &data[..],
+///     SegmReclaim::new(Pin::new(&mut consumed)),
+/// );
+///
+/// let manual = segm.into_manual_commit();
+/// // `Deref` 暴露的是一整段连续切片，可以直接交给外部接口。
+/// assert_eq!(&manual[..], &[1, 2, 3, 4]);
+///
+/// // 外部接口只处理了前 2 个元素，据此提交。
+/// let segm = manual
+///     .commit(2)
+///     .unwrap_or_else(|_| unreachable!("2 <= 4"));
+/// assert_eq!(segm.least_count(), 2);
+///
+/// // 累计消费量在段 drop 时才上报给 `TrReclaim`。
+/// drop(segm);
+/// assert_eq!(consumed, 2);
+/// ```
+pub struct ManualCommitSegmRef<'a, T, R>(SegmRef<'a, T, R>)
+where
+    R: TrReclaim;
+
+/// 以「手动提交」方式访问 [`SegmMut`] 内部连续切片的可写包装。
+///
+/// 本类型通过 [`Deref`] / [`DerefMut`] 把段中**当前空闲**的那一段连续内存整体
+/// 暴露成 `[MaybeUninit<T>]`，调用者可以直接填充它（例如交给
+/// `std::io::Read::read`、`read_exact`、`copy_from_slice` 等接口），再根据
+/// 实际写入/初始化的数量调用
+/// [`commit_unchecked`](ManualCommitSegmMut::commit_unchecked) 手动提交。
+///
+/// # 与 [`TrSegmView`] 的区别
+///
+/// 与 [`ManualCommitSegmRef`] 完全对称，差别只在可写：
+///
+/// | 能力 | [`TrSegmView`] | [`ManualCommitSegmMut`] |
+/// | --- | --- | --- |
+/// | 数据形态 | `iter_slices()` 返回 `&[MaybeUninit<T>]`，可能有多段 | `Deref` / `DerefMut` 返回**恰好一段**连续空闲切片 |
+/// | 是否消费 | 从不消费，纯观察 | [`commit_unchecked`](ManualCommitSegmMut::commit_unchecked) 立即推进段内 `offset_`，把提交的槽位视为已初始化并交给下层 |
+/// | 空段表示 | `iter_slices()` 返回 `None` | `Deref` 返回空切片 `&[]` |
+/// | 适用场景 | 窥视空闲区、统计可用空间 | 直接写入连续空闲区，按实际写入量提交 |
+///
+/// # 正确使用方法
+///
+/// 1. 用 [`SegmMut::into_manual_commit`]（或 [`ManualCommitSegmMut::new`]）包装
+///    一个已有的 [`SegmMut`]；此步会按值消耗原段。
+/// 2. 通过 `DerefMut` 写入前 `n` 个槽位，`n` 由写入接口的返回值决定。
+/// 3. 调用 `unsafe { commit_unchecked(n) }` 提交。**调用者必须保证 `[0, n)`
+///    范围内的每个槽位都已真正初始化**。
+///
+///    本类型**没有安全的 `commit`**：即使 `T: Copy`，`Copy` 也只保证按位
+///    复制、不保证内存已初始化；安全代码可以在一个槽位都没写的情况下调用
+///    提交，下层随后把它当作已初始化的 `T` 读取，构成未定义行为。因此
+///    初始化保证必须由调用者用 `unsafe` 承担，本类型无法在运行时校验。
+/// 4. 提交同样不立刻回写源缓冲：累计量在段 drop 时通过 [`TrReclaim::reclaim`]
+///    上报。提交之后请继续使用或显式 `drop` 返回的 [`SegmMut`]。
+/// 5. 未提交的槽位仍属于空闲区，下一次 `Deref` / `DerefMut` 仍会从同一位置
+///    开始暴露它们；若其中已有被写入但未提交的数据，调用者需自行避免重复
+///    初始化或泄漏。
+///
+/// # Examples
+///
+/// ```
+/// use core::{mem::MaybeUninit, pin::Pin};
+///
+/// use abs_buff::buffer::{SegmMut, SegmReclaim};
+///
+/// let mut slots = [MaybeUninit::<u8>::uninit(); 4];
+/// let mut consumed = 0usize;
+/// let segm = SegmMut::new(
+///     &mut slots[..],
+///     SegmReclaim::new(Pin::new(&mut consumed)),
+/// );
+///
+/// let mut manual = segm.into_manual_commit();
+/// // 直接写入连续空闲区，只初始化了前 2 个槽位。
+/// manual[0].write(7);
+/// manual[1].write(8);
+///
+/// // SAFETY: 前 2 个槽位已在上方初始化。
+/// let segm = unsafe { manual.commit_unchecked(2) }
+///     .unwrap_or_else(|_| unreachable!("2 <= 4"));
+/// assert_eq!(segm.least_count(), 2);
+///
+/// drop(segm);
+/// assert_eq!(consumed, 2);
+/// // SAFETY: 前 2 个槽位已在上方初始化并提交。
+/// assert_eq!(unsafe { slots[0].assume_init() }, 7);
+/// assert_eq!(unsafe { slots[1].assume_init() }, 8);
+/// ```
+pub struct ManualCommitSegmMut<'a, T, R>(SegmMut<'a, T, R>)
+where
+    R: TrReclaim;
+
+impl<'a, T, R> ManualCommitSegmRef<'a, T, R>
+where
+    R: TrReclaim,
+{
+    /// 从现有的 [`SegmRef`] 构造只读的手动提交包装。
+    ///
+    /// 一般不需要直接调用，等价写法是 [`SegmRef::into_manual_commit`]。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::pin::Pin;
+    ///
+    /// use abs_buff::buffer::{ManualCommitSegmRef, SegmRef, SegmReclaim};
+    ///
+    /// let data = [1u8, 2];
+    /// let mut consumed = 0usize;
+    /// let segm = SegmRef::new(
+    ///     &data[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// );
+    /// let manual = ManualCommitSegmRef::new(segm);
+    /// assert_eq!(&manual[..], &[1, 2]);
+    /// ```
+    pub const fn new(segm: SegmRef<'a, T, R>) -> Self {
+        ManualCommitSegmRef(segm)
+    }
+
+    /// 提交本次已消费的 `len` 个元素，推进段内消费位置。
+    ///
+    /// 这是不检查类型是否可安全消费的版本：对所有 `T` 可用，但调用者必须按
+    /// `# Safety` 的要求保证这些元素确实已被消费。`T: Copy` 时优先使用安全
+    /// 方法 [`commit`](ManualCommitSegmRef::commit)。
+    ///
+    /// 参数 `len` 相对于当前剩余内容的起点，即 `Deref` 暴露的切片的起始位置。
+    /// 成功时返回推进后的 [`SegmRef`]，其 `least_count()` 减少 `len`；失败时
+    /// 原样返回 `self`，消费位置保持不变，调用者可以改用更小的 `len` 重试或
+    /// 直接 drop。
+    ///
+    /// 提交只记录进度，不会立即调用 [`TrReclaim::reclaim`]；累计消费量在返回
+    /// 的 [`SegmRef`]（或本包装）被 drop 时才上报。
+    ///
+    /// # Safety
+    ///
+    /// 当 `len <= self.len()` 时，调用者必须保证 `[0, len)` 的这
+    /// `len` 个元素已经按源缓冲的契约处理：对于 `T: !Copy`，必须已经把它们
+    /// 移出（例如通过 `ptr::read`）或丢弃，或者确认下游 [`TrReclaim`] 会在
+    /// 提交时负责 drop；否则源缓冲不会 drop 它们，造成泄漏。本函数本身不会
+    /// 读取或 drop 任何元素。
+    ///
+    /// 当 `len > self.len()` 时函数返回 `Err(self)` 且不推进，不会
+    /// 读取或消费任何元素。
+    ///
+    /// # Errors
+    ///
+    /// 当 `len > self.len()`（即超过当前剩余元素数）时返回
+    /// `Err(self)`，且不推进消费位置。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::pin::Pin;
+    ///
+    /// use abs_buff::buffer::{SegmRef, SegmReclaim};
+    ///
+    /// let data = [1u8, 2, 3];
+    /// let mut consumed = 0usize;
+    /// let manual = SegmRef::new(
+    ///     &data[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// )
+    /// .into_manual_commit();
+    ///
+    /// // SAFETY: 这 3 个 `u8` 是 `Copy`，提交不会留下需要 drop 的元素。
+    /// let segm = unsafe { manual.commit_unchecked(3) }
+    ///     .unwrap_or_else(|_| unreachable!("3 <= 3"));
+    /// assert!(segm.is_empty());
+    /// ```
+    pub unsafe fn commit_unchecked(mut self, len: usize) -> Result<SegmRef<'a, T, R>, Self> {
+        if self.0.buffer_.len() - self.0.offset_ >= len {
+            self.0.offset_ += len;
+            Result::Ok(self.0)
+        } else {
+            Result::Err(self)
+        }
+    }
+}
+
+impl<'a, T, R> ManualCommitSegmRef<'a, T, R>
+where
+    R: TrReclaim,
+    T: Copy,
+{
+    /// 提交本次已消费的 `len` 个元素，推进段内消费位置。
+    ///
+    /// 本方法只在 `T: Copy` 时可用。`Copy` 类型没有 drop glue，源缓冲在提交后
+    /// 不再 drop 这些元素也不会泄漏；`Deref` 暴露的又已经是已初始化的 `&[T]`，
+    /// 因此可以安全地读取/复制后提交。
+    ///
+    /// 参数 `len` 相对于当前剩余内容的起点，即 `Deref` 暴露的切片的起始位置。
+    /// 成功时返回推进后的 [`SegmRef`]，其 `least_count()` 减少 `len`；失败时
+    /// 原样返回 `self`，消费位置保持不变，调用者可以改用更小的 `len` 重试或
+    /// 直接 drop。
+    ///
+    /// 提交只记录进度，不会立即调用 [`TrReclaim::reclaim`]；累计消费量在返回
+    /// 的 [`SegmRef`]（或本包装）被 drop 时才上报。
+    ///
+    /// # Errors
+    ///
+    /// 当 `len > self.len()`（即超过当前剩余元素数）时返回
+    /// `Err(self)`，且不推进消费位置。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::pin::Pin;
+    ///
+    /// use abs_buff::buffer::{SegmRef, SegmReclaim};
+    ///
+    /// let data = [1u8, 2, 3];
+    /// let mut consumed = 0usize;
+    /// let manual = SegmRef::new(
+    ///     &data[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// )
+    /// .into_manual_commit();
+    ///
+    /// let segm = manual
+    ///     .commit(3)
+    ///     .unwrap_or_else(|_| unreachable!("3 <= 3"));
+    /// assert!(segm.is_empty());
+    /// ```
+    pub fn commit(self, len: usize) -> Result<SegmRef<'a, T, R>, Self> {
+        // SAFETY: `T: Copy` 没有 drop glue，提交不会把需要 drop 的元素丢给
+        // 源缓冲；`Deref` 暴露的是已初始化的 `&[T]`，也不存在未初始化读取。
+        unsafe { self.commit_unchecked(len) }
+    }
+}
+
+impl<'a, T, R> ManualCommitSegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    /// 从现有的 [`SegmMut`] 构造可写的手动提交包装。
+    ///
+    /// 一般不需要直接调用，等价写法是 [`SegmMut::into_manual_commit`]。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::{mem::MaybeUninit, pin::Pin};
+    ///
+    /// use abs_buff::buffer::{ManualCommitSegmMut, SegmMut, SegmReclaim};
+    ///
+    /// let mut slots = [MaybeUninit::<u8>::uninit(); 2];
+    /// let mut consumed = 0usize;
+    /// let segm = SegmMut::new(
+    ///     &mut slots[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// );
+    /// let manual = ManualCommitSegmMut::new(segm);
+    /// assert_eq!(manual.len(), 2);
+    /// ```
+    pub const fn new(segm: SegmMut<'a, T, R>) -> Self {
+        ManualCommitSegmMut(segm)
+    }
+
+    /// 提交本次已初始化的 `len` 个槽位，推进段内空闲位置。
+    ///
+    /// 本方法没有安全版本：即使 `T: Copy`，`MaybeUninit<T>` 的初始化状态也
+    /// 无法由类型系统校验，安全代码可以在一个槽位都没写的情况下调用提交，
+    /// 导致下层读取未初始化内存。因此初始化保证必须由调用者用 `unsafe` 承担。
+    ///
+    /// 参数 `len` 相对于当前空闲区的起点，即 `DerefMut` 暴露的切片的起始位置。
+    /// 成功时返回推进后的 [`SegmMut`]，其 `least_count()` 减少 `len`；失败时
+    /// 原样返回 `self`，空闲位置保持不变，调用者可以改用更小的 `len` 重试或
+    /// 直接 drop。
+    ///
+    /// 提交只记录进度，不会立即调用 [`TrReclaim::reclaim`]；累计量在返回的
+    /// [`SegmMut`]（或本包装）被 drop 时才上报。
+    ///
+    /// # Safety
+    ///
+    /// 当 `len <= self.len()` 时，调用者必须保证 `[0, len)` 范围内的
+    /// 每个槽位都已真正初始化。下层会把提交的槽位当作已初始化的 `T` 读取；
+    /// 提交未初始化槽位属于违反 `MaybeUninit` 契约，会导致未定义行为。本类型
+    /// 不会在运行时校验初始化状态。
+    ///
+    /// 当 `len > self.len()` 时函数返回 `Err(self)` 且不推进，不会
+    /// 读取任何槽位。
+    ///
+    /// # Errors
+    ///
+    /// 当 `len > self.len()`（即超过当前空闲槽位数）时返回
+    /// `Err(self)`，且不推进空闲位置。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::{mem::MaybeUninit, pin::Pin};
+    ///
+    /// use abs_buff::buffer::{SegmMut, SegmReclaim};
+    ///
+    /// let mut slots = [MaybeUninit::<u8>::uninit(); 3];
+    /// let mut consumed = 0usize;
+    /// let mut manual = SegmMut::new(
+    ///     &mut slots[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// )
+    /// .into_manual_commit();
+    ///
+    /// manual[0].write(b'a');
+    /// manual[1].write(b'b');
+    ///
+    /// // SAFETY: 前 2 个槽位已在上方初始化。
+    /// let segm = unsafe { manual.commit_unchecked(2) }
+    ///     .unwrap_or_else(|_| unreachable!("2 <= 3"));
+    /// assert_eq!(segm.least_count(), 1);
+    /// ```
+    pub unsafe fn commit_unchecked(mut self, len: usize) -> Result<SegmMut<'a, T, R>, Self> {
+        if self.0.buffer_.len() - self.0.offset_ >= len {
+            self.0.offset_ += len;
+            Result::Ok(self.0)
+        } else {
+            Result::Err(self)
+        }
+    }
+}
+
+impl<'a, T, R> Deref for ManualCommitSegmRef<'a, T, R>
+where
+    R: TrReclaim,
+{
+    type Target = [T];
+
+    /// 返回段中当前未被消费的连续切片。
+    ///
+    /// 空段返回空切片（而不是 [`Option::None`]，与
+    /// [`TrSegmView::iter_slices`] 不同）。切片借用本包装，提交方法会消耗
+    /// 包装，因此不存在提交后仍能使用旧切片的时机。
+    fn deref(&self) -> &Self::Target {
+        &self.0.buffer_[self.0.offset_..]
+    }
+}
+
+impl<'a, T, R> Deref for ManualCommitSegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    type Target = [MaybeUninit<T>];
+
+    /// 返回段中当前空闲的连续切片。
+    ///
+    /// 空段返回空切片（而不是 [`Option::None`]，与
+    /// [`TrSegmView::iter_slices`] 不同）。
+    fn deref(&self) -> &Self::Target {
+        &self.0.buffer_[self.0.offset_..]
+    }
+}
+
+impl<'a, T, R> DerefMut for ManualCommitSegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    /// 以 `&mut [MaybeUninit<T>]` 暴露当前空闲的连续切片，供调用者就地写入。
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0.buffer_[self.0.offset_..]
+    }
+}
+
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// Convert SegmRef/SegmMut to CommittableSliceRef/Mut
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+impl<'a, T, R> SegmRef<'a, T, R>
+where
+    R: TrReclaim,
+{
+    /// 把本段转换为只读的手动提交包装 [`ManualCommitSegmRef`]。
+    ///
+    /// 转换按值消耗 `self`：转换后原 [`SegmRef`] 不再可用，消费进度改由包装
+    /// 的 [`commit`](ManualCommitSegmRef::commit)（`T: Copy`）或
+    /// [`commit_unchecked`](ManualCommitSegmRef::commit_unchecked) 推进。若只是
+    /// 想观察数据而不改变消费进度，请改用 [`TrSegmView::iter_slices`]。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::pin::Pin;
+    ///
+    /// use abs_buff::buffer::{SegmRef, SegmReclaim};
+    ///
+    /// let data = [1u8, 2, 3];
+    /// let mut consumed = 0usize;
+    /// let manual = SegmRef::new(
+    ///     &data[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// )
+    /// .into_manual_commit();
+    ///
+    /// assert_eq!(&manual[..], &[1, 2, 3]);
+    /// ```
+    pub fn into_manual_commit(self) -> ManualCommitSegmRef<'a, T, R> {
+        ManualCommitSegmRef::new(self)
+    }
+}
+
+impl<'a, T, R> SegmMut<'a, T, R>
+where
+    R: TrReclaim,
+{
+    /// 把本段转换为可写的手动提交包装 [`ManualCommitSegmMut`]。
+    ///
+    /// 转换按值消耗 `self`：转换后原 [`SegmMut`] 不再可用，空闲区进度改由包装
+    /// 的 [`commit_unchecked`](ManualCommitSegmMut::commit_unchecked) 推进。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::{mem::MaybeUninit, pin::Pin};
+    ///
+    /// use abs_buff::buffer::{SegmMut, SegmReclaim};
+    ///
+    /// let mut slots = [MaybeUninit::<u8>::uninit(); 3];
+    /// let mut consumed = 0usize;
+    /// let manual = SegmMut::new(
+    ///     &mut slots[..],
+    ///     SegmReclaim::new(Pin::new(&mut consumed)),
+    /// )
+    /// .into_manual_commit();
+    ///
+    /// assert_eq!(manual.len(), 3);
+    /// ```
+    pub fn into_manual_commit(self) -> ManualCommitSegmMut<'a, T, R> {
+        ManualCommitSegmMut(self)
+    }
+}
+
+
 #[gen_may_cancel_future(SegmRefOutput, pub, new(pub(crate)))]
 async fn segm_ref_output_async_<'a, 'f, TyData, TyRecl, TyOut, TyTok>(
     segm: &'f mut SegmRef<'a, TyData, TyRecl>,
@@ -945,7 +1438,14 @@ where
 
 #[cfg(test)]
 mod tests_ {
-    use std::{vec, vec::Vec};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        vec,
+        vec::Vec,
+    };
 
     use super::*;
 
@@ -1424,5 +1924,385 @@ mod tests_ {
             assert_eq!(segm.least_count(), 2);
         }
         assert_eq!(consumed, 2);
+    }
+
+    //-- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
+    // ManualCommitSegmRef / ManualCommitSegmMut
+    //-- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----
+
+    /// 以原子计数记录 `TrReclaim::reclaim` 的测试用回收器。
+    ///
+    /// 使用原子计数而不是 `SegmReclaim` + `&mut usize`，是为了在段仍然存活时
+    /// 也能读取累计回收量，从而验证「`commit` 只推进进度、drop 时才回收」。
+    ///
+    /// A test reclaimer that records `TrReclaim::reclaim` into an atomic
+    /// counter, so the total stays observable while the segment is alive.
+    #[derive(Clone)]
+    struct CountingReclaim_(Arc<AtomicUsize>);
+
+    impl CountingReclaim_ {
+        fn new_() -> Self {
+            CountingReclaim_(Arc::new(AtomicUsize::new(0)))
+        }
+
+        fn total_(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl TrReclaim for CountingReclaim_ {
+        fn reclaim(&mut self, amount: usize) -> usize {
+            self.0.fetch_add(amount, Ordering::SeqCst)
+        }
+    }
+
+    /// 断言 `commit` 成功并取出推进后的段。
+    ///
+    /// `commit` 的 `Ok` 与 `Err` 是不同类型，且包装没有实现 `Debug`，因此不能
+    /// 使用 `expect` / `unwrap`；这里用 `match` 表达「必须成功」。
+    ///
+    /// Asserts that `commit` succeeds and returns the advanced segment.
+    fn expect_commit_ok_<X, E>(res: Result<X, E>) -> X {
+        match res {
+            Result::Ok(x) => x,
+            Result::Err(_) => panic!("commit should succeed"),
+        }
+    }
+
+    /// 测试 `ManualCommitSegmRef` 暴露完整剩余切片，并只在 `commit` 时推进
+    /// 消费位置、在段 drop 时才回写外部计数器。
+    ///
+    /// Tests that `ManualCommitSegmRef` exposes the whole remaining slice,
+    /// advances the consumption position only on `commit`, and reports the
+    /// total to the outside counter only when the segment is dropped.
+    ///
+    /// - 手段：构造 8 个 `u32` 的 `SegmRef`，转成手动提交包装后先 `Deref`
+    ///   读取全部内容；`commit(3)` 后再转成包装读取剩余内容；最后提交剩余 5 个。
+    /// - 判断：两次 `Deref` 的结果分别为 `[0..8)` 与 `[3..8)`；`least_count()`
+    ///   依次为 8、5、0；第一次 `commit` 后原子回收计数仍为 0（尚未 drop），
+    ///   最终 drop 后为 8。
+    #[test]
+    fn manual_commit_segm_ref_exposes_and_commits() {
+        const LEN: usize = 8;
+        let data: Vec<u32> = (0..LEN as u32).collect();
+        let counter = CountingReclaim_::new_();
+        let segm = SegmRef::new(&data[..], counter.clone());
+
+        let manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), LEN);
+        assert_eq!(&manual[..], &data[..]);
+
+        let segm = expect_commit_ok_(manual.commit(3));
+        assert_eq!(segm.least_count(), LEN - 3);
+        assert_eq!(
+            counter.total_(),
+            0,
+            "commit must not reclaim before the segment is dropped"
+        );
+
+        let manual = segm.into_manual_commit();
+        assert_eq!(
+            &manual[..],
+            &data[3..],
+            "the next view must start right after the committed part"
+        );
+
+        let segm = expect_commit_ok_(manual.commit(LEN - 3));
+        assert_eq!(segm.least_count(), 0);
+        assert!(segm.is_empty());
+
+        drop(segm);
+        assert_eq!(counter.total_(), LEN);
+    }
+
+    /// 测试 `ManualCommitSegmRef::commit` 拒绝超过剩余量的提交，且失败后段
+    /// 保持原消费位置。
+    ///
+    /// Tests that `ManualCommitSegmRef::commit` rejects a length larger than
+    /// the remaining count and keeps the segment position unchanged.
+    ///
+    /// - 手段：4 个元素的段转成包装后，直接 `commit(5)`。
+    /// - 判断：返回 `Err`，其包装仍暴露完整的 4 个元素、`len() == 4`；drop 后
+    ///   外部 `consumed == 0`（没有发生任何消费）。
+    #[test]
+    fn manual_commit_segm_ref_commit_beyond_remaining_is_rejected() {
+        const LEN: usize = 4;
+        let data = [1u8, 2, 3, 4];
+        let mut consumed = 0usize;
+        let segm = SegmRef::new(&data[..], SegmReclaim::new(Pin::new(&mut consumed)));
+
+        let manual = segm.into_manual_commit();
+        let manual = match manual.commit(LEN + 1) {
+            Result::Ok(_) => panic!("commit beyond the remaining count must fail"),
+            Result::Err(this) => this,
+        };
+        assert_eq!(manual.len(), LEN);
+        assert_eq!(&manual[..], &data[..]);
+
+        drop(manual);
+        assert_eq!(consumed, 0);
+    }
+
+    /// 测试 `ManualCommitSegmRef::commit(0)` 是空操作。
+    ///
+    /// Tests that `ManualCommitSegmRef::commit(0)` is a no-op.
+    ///
+    /// - 手段：4 个元素的段调用 `commit(0)`。
+    /// - 判断：返回的段 `least_count() == 4`，`Deref` 内容不变；drop 后外部
+    ///   `consumed == 0`。
+    #[test]
+    fn manual_commit_segm_ref_commit_zero_is_noop() {
+        let data = [5u8, 6, 7, 8];
+        let mut consumed = 0usize;
+        let segm = SegmRef::new(&data[..], SegmReclaim::new(Pin::new(&mut consumed)));
+
+        let manual = segm.into_manual_commit();
+        let segm = expect_commit_ok_(manual.commit(0));
+        assert_eq!(segm.least_count(), data.len());
+        assert_eq!(segm.iter_slices(), Some(&data[..]));
+
+        drop(segm);
+        assert_eq!(consumed, 0);
+    }
+
+    /// 测试直接使用 `ManualCommitSegmRef::new` 构造，以及提交完最后一个
+    /// 元素后 `Deref` 返回空切片。
+    ///
+    /// Tests constructing through `ManualCommitSegmRef::new` directly and
+    /// that `Deref` yields an empty slice once everything is committed.
+    ///
+    /// - 手段：`new` 包装一个 2 元素的 `SegmRef`，`commit(2)` 后再转成包装。
+    /// - 判断：第一次 `Deref` 为 `[7, 8]`；提交完后再包装的 `len() == 0` 且
+    ///   `Deref` 为空切片；drop 后 `consumed == 2`。
+    #[test]
+    fn manual_commit_segm_ref_new_and_empty_view() {
+        let data = [7u8, 8];
+        let mut consumed = 0usize;
+        let segm = SegmRef::new(&data[..], SegmReclaim::new(Pin::new(&mut consumed)));
+
+        let manual = ManualCommitSegmRef::new(segm);
+        assert_eq!(&manual[..], &[7u8, 8][..]);
+
+        let segm = expect_commit_ok_(manual.commit(2));
+        let manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), 0);
+        assert_eq!(&manual[..], &[] as &[u8]);
+
+        drop(manual);
+        assert_eq!(consumed, 2);
+    }
+
+    /// 测试 `ManualCommitSegmMut` 可通过 `DerefMut` 直接写入连续空闲区，并用
+    /// `commit_unchecked` 提交实际初始化的槽位数。
+    ///
+    /// Tests that `ManualCommitSegmMut` allows writing through `DerefMut` and
+    /// commits the number of slots that were actually initialized.
+    ///
+    /// - 手段：6 个 `MaybeUninit<u32>` 槽位转成手动提交包装，写入前 4 个槽位，
+    ///   然后在 `unsafe` 中调用 `commit_unchecked(4)`。
+    /// - 判断：返回的 `SegmMut::least_count() == 2`；drop 后 `consumed == 4`，
+    ///   且 `storage[..4]` 读出的值正是写入的 `11..=14`。
+    #[test]
+    fn manual_commit_segm_mut_writes_and_commits() {
+        const LEN: usize = 6;
+        let mut storage = [MaybeUninit::<u32>::uninit(); LEN];
+        let mut consumed = 0usize;
+        let segm = SegmMut::new(&mut storage[..], SegmReclaim::new(Pin::new(&mut consumed)));
+
+        let mut manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), LEN);
+        manual[0].write(11);
+        manual[1].write(12);
+        manual[2].write(13);
+        manual[3].write(14);
+
+        // SAFETY: 前 4 个槽位已在上方初始化。
+        let segm = expect_commit_ok_(unsafe { manual.commit_unchecked(4) });
+        assert_eq!(segm.least_count(), LEN - 4);
+
+        drop(segm);
+        assert_eq!(consumed, 4);
+        assert_eq!(read_init(&storage[..4]), vec![11, 12, 13, 14]);
+    }
+
+    /// 测试 `ManualCommitSegmMut::commit_unchecked` 拒绝超过空闲槽位数的提交，
+    /// 且失败后已写入但未提交的数据不会被上报为已初始化。
+    ///
+    /// Tests that `ManualCommitSegmMut::commit_unchecked` rejects a length
+    /// larger than the free slot count, and that the uncommitted writes are not
+    /// reported.
+    ///
+    /// - 手段：4 个槽位的段转成包装，写入前 2 个槽位后，在 `unsafe` 中调用
+    ///   `commit_unchecked(5)`。
+    /// - 判断：返回 `Err`，其包装 `len() == 4`；drop 后外部 `consumed == 0`。
+    #[test]
+    fn manual_commit_segm_mut_commit_beyond_remaining_is_rejected() {
+        const LEN: usize = 4;
+        let mut storage = [MaybeUninit::<u8>::uninit(); LEN];
+        let mut consumed = 0usize;
+        let segm = SegmMut::new(&mut storage[..], SegmReclaim::new(Pin::new(&mut consumed)));
+
+        let mut manual = segm.into_manual_commit();
+        manual[0].write(1);
+        manual[1].write(2);
+
+        // SAFETY: `LEN + 1` 超过空闲槽位数，函数保证返回 `Err` 且不读取
+        // 任何槽位，因此这里无需初始化全部槽位。
+        let manual = match unsafe { manual.commit_unchecked(LEN + 1) } {
+            Result::Ok(_) => panic!("commit beyond the free slot count must fail"),
+            Result::Err(this) => this,
+        };
+        assert_eq!(manual.len(), LEN);
+
+        drop(manual);
+        assert_eq!(consumed, 0);
+    }
+
+    /// 测试 `ManualCommitSegmMut` 部分提交后，下一次暴露的空闲区正好从已提交
+    /// 部分之后开始。
+    ///
+    /// Tests that after a partial commit a `ManualCommitSegmMut` exposes the
+    /// free area starting exactly after the committed slots.
+    ///
+    /// - 手段：6 个槽位先写入并提交 2 个，再转成包装确认剩余长度，再写入并提交
+    ///   2 个，最后写入并提交剩余 2 个。
+    /// - 判断：三次提交后 `least_count()` 分别为 4、2、0；最终 `consumed == 6`，
+    ///   `storage` 依次为 `[11, 12, 21, 22, 31, 32]`（每批都接在已提交部分之后）。
+    #[test]
+    fn manual_commit_segm_mut_partial_commit_next_is_next() {
+        const LEN: usize = 6;
+        let mut storage = [MaybeUninit::<u8>::uninit(); LEN];
+        let mut consumed = 0usize;
+        let segm = SegmMut::new(&mut storage[..], SegmReclaim::new(Pin::new(&mut consumed)));
+
+        let mut manual = segm.into_manual_commit();
+        manual[0].write(11);
+        manual[1].write(12);
+        // SAFETY: 前 2 个槽位已在上方初始化。
+        let segm = expect_commit_ok_(unsafe { manual.commit_unchecked(2) });
+        assert_eq!(segm.least_count(), LEN - 2);
+
+        let mut manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), LEN - 2);
+        manual[0].write(21);
+        manual[1].write(22);
+        // SAFETY: 本批 2 个槽位已在上方初始化。
+        let segm = expect_commit_ok_(unsafe { manual.commit_unchecked(2) });
+        assert_eq!(segm.least_count(), LEN - 4);
+
+        // 提交完剩余 2 个槽位后，段变为空。
+        let mut manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), LEN - 4);
+        manual[0].write(31);
+        manual[1].write(32);
+        // SAFETY: 剩余 2 个槽位已在上方初始化。
+        let segm = expect_commit_ok_(unsafe { manual.commit_unchecked(2) });
+        assert_eq!(segm.least_count(), 0);
+        assert!(segm.is_empty());
+
+        // 空段再包装后 `DerefMut` 暴露的是空切片。
+        let manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), 0);
+
+        drop(manual);
+        assert_eq!(consumed, LEN);
+        assert_eq!(read_init(&storage), vec![11, 12, 21, 22, 31, 32]);
+    }
+
+    /// 测试 [`TrSegmView`] 只观察不消费，而 `ManualCommitSegmRef` 只有
+    /// `commit` 才推进消费位置；两者对空段的表示也不同。
+    ///
+    /// Tests that [`TrSegmView`] only observes without consuming, while
+    /// `ManualCommitSegmRef` advances only on `commit`; the two also differ
+    /// in how they represent an empty segment.
+    ///
+    /// - 手段：对同一 4 元素段交替使用 `TrSegmView::iter_slices` 与手动提交
+    ///   包装的 `Deref` / `commit`，并用原子回收计数观察回收时机。
+    /// - 判断：`iter_slices` 与未提交的 `Deref` 都不改变 `least_count()`；
+    ///   `commit(1)` 后视图从第 2 个元素开始；全部提交后 `iter_slices` 返回
+    ///   `None`，而 `Deref` 返回空切片；drop 前回收计数为 0，drop 后为 4。
+    #[test]
+    fn manual_commit_segm_ref_view_does_not_consume() {
+        let data = [10u8, 20, 30, 40];
+        let counter = CountingReclaim_::new_();
+        let segm = SegmRef::new(&data[..], counter.clone());
+
+        // `TrSegmView` 只读取，不推进。
+        assert_eq!(
+            TrSegmView::iter_slices(&segm),
+            Some(&[10u8, 20, 30, 40][..])
+        );
+        assert_eq!(TrSegmView::least_count(&segm), 4);
+        assert_eq!(counter.total_(), 0);
+
+        // 转成手动提交包装后，`Deref` 同样先只读取。
+        let manual = segm.into_manual_commit();
+        assert_eq!(&manual[..], &[10u8, 20, 30, 40][..]);
+        assert_eq!(manual.len(), 4);
+        assert_eq!(counter.total_(), 0);
+
+        // 只有 `commit` 才推进消费位置。
+        let segm = expect_commit_ok_(manual.commit(1));
+        assert_eq!(TrSegmView::least_count(&segm), 3);
+        assert_eq!(TrSegmView::iter_slices(&segm), Some(&[20u8, 30, 40][..]));
+        assert_eq!(
+            counter.total_(),
+            0,
+            "commit only tracks progress, it does not reclaim"
+        );
+
+        let segm = expect_commit_ok_(segm.into_manual_commit().commit(3));
+        assert_eq!(TrSegmView::least_count(&segm), 0);
+        assert_eq!(
+            TrSegmView::iter_slices(&segm),
+            None,
+            "the view reports None for an empty segment"
+        );
+
+        let manual = segm.into_manual_commit();
+        assert_eq!(manual.len(), 0);
+        assert_eq!(
+            &manual[..],
+            &[] as &[u8],
+            "Deref reports an empty slice for an empty segment"
+        );
+
+        drop(manual);
+        assert_eq!(counter.total_(), 4);
+    }
+
+    /// 测试从 `SegmRef::as_segm_ref` 得到的子段转成手动提交包装后，提交量在
+    /// 子段 drop 时推进父段消费位置。
+    ///
+    /// Tests that manually committing on a child segment obtained from
+    /// `SegmRef::as_segm_ref` advances the parent position when the child is
+    /// dropped.
+    ///
+    /// - 手段：6 元素父段调用 `as_segm_ref` 得到子段，子段转成手动提交包装并
+    ///   `commit(2)`。
+    /// - 判断：子段存活时父段 `least_count() == 4`，原子回收计数仍为 0；
+    ///   子段 drop 后父段 `least_count() == 4`（位置已推进），父段 drop 后
+    ///   回收计数为 2。
+    #[test]
+    fn manual_commit_child_advances_parent() {
+        const LEN: usize = 6;
+        let data: Vec<u8> = (0..LEN as u8).collect();
+        let counter = CountingReclaim_::new_();
+        let mut segm = SegmRef::new(&data[..], counter.clone());
+
+        {
+            let child = segm.as_segm_ref();
+            let manual = child.into_manual_commit();
+            assert_eq!(&manual[..], &data[..]);
+
+            let child = expect_commit_ok_(manual.commit(2));
+            assert_eq!(child.least_count(), LEN - 2);
+        }
+
+        assert_eq!(segm.least_count(), LEN - 2);
+        assert_eq!(counter.total_(), 0, "the parent has not been dropped yet");
+
+        drop(segm);
+        assert_eq!(counter.total_(), 2);
     }
 }

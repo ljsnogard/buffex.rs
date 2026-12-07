@@ -293,27 +293,16 @@ where
 
 /// 把 `payload` 写进任意实现了 `TrBuffWrite` 的写端，段 drop 即提交进环。
 ///
-/// 返回实际写入的字节数（环被关闭时提前结束，不 panic）。
+/// 返回实际写入的字节数（环被关闭时提前结束，不 panic）：全量写失败时 `done()`
+/// 正是已经写进去的数量。
 async fn fill_write_<T>(tx: &mut T, payload: &[u8]) -> usize
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
-    T::Err: core::fmt::Debug,
 {
-    let mut off = 0usize;
-    while off < payload.len() {
-        let demand = Demand::at_least(1);
-        let some = tx.write_async(&demand).await;
-        let mut segm = match some.pick_left() {
-            Option::Some(segm) => segm,
-            Option::None => break, // 已关闭：剩下的写不进去了
-        };
-        let moved = segm.move_items_from(&payload[off..]);
-        assert!(moved > 0, "借出的写段不应为空");
-        off += moved;
-        drop(segm); // 提交：进入环，等待泵搬给设备
+    match tx.write_all_async(payload).await {
+        Result::Ok(_) => payload.len(),
+        Result::Err(err) => err.done(),
     }
-    off
 }
 
 // ---------------------------------------------------------------------------

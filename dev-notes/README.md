@@ -18,7 +18,13 @@
 
 （新增 issue 时在此登记；关闭的保留编号并标注状态）
 
-- 暂无。
+- [#1](https://github.com/ljsnogard/buffex.rs/issues/1)
+  `abs_buff: read_all_async 收口读满循环，并新增 write_all_async 收口写全循环`
+  — **OPEN / 已实现，待评审**。定稿于 #1：`fill_async` 改名 `read_all_async`（读满，未满即错），
+  新增公共错误 `IncompleteError<E>`（`Unsatisfied { done, expected }` /
+  `Io { done, err }`）与 `TrBuffWrite::write_all_async`；两者返回
+  `Result<usize, IncompleteError<E>>`（不用 `SomeOf`）。不做 `flush_all_async`
+  与同步版。范围：`abs_buff`、`buffex.rs`、`smux_v1`。
 
 
 ## 文件命名与写作约定

@@ -23,9 +23,7 @@ use tokio::io::AsyncWrite;
 // 之后的 `abs_buff::…` 路径才可解析（与 `tests/pump_.rs` 的写法一致）。
 use buffex::x_deps::abs_buff;
 
-use abs_buff::{
-    Demand,
-};
+use abs_buff::TrBuffWrite;
 use buffex_tokio_adapt::{BuffWrite, DefaultAllocConfig};
 
 /// 空转护栏：统计设备被调用的次数，超过上限即 panic。
@@ -163,15 +161,9 @@ async fn submit_<W>(tx: &mut BuffWrite<W, DefaultAllocConfig>, payload: &[u8])
 where
     W: AsyncWrite + Unpin,
 {
-    let mut off = 0usize;
-    while off < payload.len() {
-        let demand = Demand::at_least(1);
-        let some = tx.write_async(&demand).await;
-        let mut segm = some.pick_left().expect("应能借出写段");
-        let moved = segm.move_items_from(&payload[off..]);
-        assert!(moved > 0, "借出的写段不应为空");
-        off += moved;
-        drop(segm);
+    // 写全循环由 `TrBuffWrite::write_all_async` 负责。
+    if let Err(err) = tx.write_all_async(payload).await {
+        panic!("提交进环失败：{err}");
     }
 }
 

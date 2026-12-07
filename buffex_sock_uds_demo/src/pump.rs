@@ -16,8 +16,8 @@
 use core::mem::MaybeUninit;
 
 use abs_buff::{
-    Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+    Demand, IncompleteError, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
+    buffer::{TrSegmRef, TrSegmView},
 };
 use buffex::{
     ring::{ConsumerError, ProducerError},
@@ -68,43 +68,28 @@ impl std::error::Error for PumpError {}
 
 /// 把 `payload` 全部写进写端。
 ///
-/// 每次借段、`move_items_from` 搬一部分、drop 段提交，直到整段写完。
-/// 段可以小于 `payload`（环容量小于负载时必然如此），因此循环天然处理部分搬运。
+/// 「借段 → 搬前缀 → 段 drop 提交」的循环由 `abs_buff` 的
+/// [`TrBuffWrite::write_all_async`] 负责：它按剩余量索取（`no_more_than`），
+/// 段可以小于 `payload`，因此与环容量无关。
 ///
 /// # Errors
 ///
 /// 写端关闭 / 取消、或环报出异常状态时返回 [`PumpError`]。
 pub async fn write_all<T>(tx: &mut T, payload: &[u8]) -> Result<(), PumpError>
 where
-    T: TrBuffWrite<u8>
-        + TrBuffTryWrite<u8, Err = ProducerError<usize>>
-        + Unpin,
-    for<'s> T::SegmMut<'s>: TrSegmMut<'s, u8>,
+    T: TrBuffWrite<u8> + TrBuffTryWrite<u8, Err = ProducerError<usize>> + Unpin,
 {
-    let mut off = 0usize;
-    while off < payload.len() {
-        let demand = Demand::at_least(1);
-        let some = tx.write_async(&demand).await;
-        if let Some(err) = some.as_ref().pick_right() {
-            return Err(match err {
-                ProducerError::Closing => PumpError::WriteClosed,
-                ProducerError::Cancelled => PumpError::WriteCancelled,
-                ProducerError::Stuffed(_) => {
-                    PumpError::RingStuck("at_least(1) 下报 Stuffed")
-                }
-                ProducerError::Unsatisfiable => PumpError::Unsatisfiable,
-            });
-        }
-        let mut segm = some.pick_left().ok_or(PumpError::ZeroMove)?;
-        let moved = segm.move_items_from(&payload[off..]);
-        // 段在这里 drop：按已写入量提交进环，唤醒等待的读端。
-        drop(segm);
-        if moved == 0 {
-            return Err(PumpError::ZeroMove);
-        }
-        off += moved;
+    match tx.write_all_async(payload).await {
+        Result::Ok(_) => Ok(()),
+        Result::Err(IncompleteError::Io { err, .. }) => Err(match err {
+            ProducerError::Closing => PumpError::WriteClosed,
+            ProducerError::Cancelled => PumpError::WriteCancelled,
+            ProducerError::Stuffed(_) => PumpError::RingStuck("at_least(1) 下报 Stuffed"),
+            ProducerError::Unsatisfiable => PumpError::Unsatisfiable,
+        }),
+        // 没有设备错误却写不进去：正常路径不应发生。
+        Result::Err(IncompleteError::Unsatisfied { .. }) => Err(PumpError::ZeroMove),
     }
-    Ok(())
 }
 
 /// 读端中转台：把环段搬进内部 `MaybeUninit` 缓冲，并给出已初始化的前缀。

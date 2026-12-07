@@ -1,4 +1,4 @@
-﻿use core::fmt;
+use core::fmt;
 
 pub trait TrErrTag
 where
@@ -43,6 +43,144 @@ where
     TyTag: TrErrTag,
 {
     fn err_tag(&self) -> TyTag;
+}
+
+/// 「全量读写」未完成时返回的错误。
+///
+/// [`TrBuffRead::read_all_async`](crate::TrBuffRead::read_all_async) 与
+/// [`TrBuffWrite::write_all_async`](crate::TrBuffWrite::write_all_async) 的契约是
+/// **要么把目标的全部容量读满 / 写满，要么报错**。底层设备自己的错误与「设备没有
+/// 报错、但无法再按要求推进」都收敛到本类型，并统一携带**实际完成的元素数**。
+///
+/// 标签映射：
+///
+/// - [`IncompleteError::Unsatisfied`] → [`ReadErrTag::Unsatisfied`] /
+///   [`WriteErrTag::Unsatisfied`]；
+/// - [`IncompleteError::Io`] → 透传内部设备错误的标签。
+///
+/// # Examples
+///
+/// ```
+/// use core::convert::Infallible;
+///
+/// use abs_buff::error::{
+///     IncompleteError,
+///     ReadErrTag,
+///     TaggedError,
+///     TrTaggedError,
+/// };
+///
+/// let err = IncompleteError::<TaggedError<Infallible, ReadErrTag>>::Unsatisfied {
+///     done: 3usize,
+///     expected: 8usize,
+/// };
+/// assert_eq!(err.done(), 3usize);
+/// assert_eq!(err.expected(), Option::Some(8usize));
+/// assert_eq!(err.err_tag(), ReadErrTag::Unsatisfied);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IncompleteError<E> {
+    /// 设备没有报错，但全量 IO 无法再推进：`done` 已完成，`expected` 是要求的总量。
+    Unsatisfied {
+        /// 实际完成的元素数。
+        done: usize,
+        /// 要求完成的元素总数。
+        expected: usize,
+    },
+
+    /// 底层设备报错：`done` 是报错前已完成的元素数。
+    Io {
+        /// 实际完成的元素数。
+        done: usize,
+        /// 底层设备错误。
+        err: E,
+    },
+}
+
+impl<E> IncompleteError<E> {
+    /// 实际完成的元素数。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_buff::error::IncompleteError;
+    ///
+    /// let err = IncompleteError::<()>::Io { done: 2usize, err: () };
+    /// assert_eq!(err.done(), 2usize);
+    /// ```
+    pub const fn done(&self) -> usize {
+        match self {
+            Self::Unsatisfied { done, .. } | Self::Io { done, .. } => *done,
+        }
+    }
+
+    /// 要求完成的元素总数；只有 [`IncompleteError::Unsatisfied`] 记录该值。
+    pub const fn expected(&self) -> Option<usize> {
+        match self {
+            Self::Unsatisfied { expected, .. } => Option::Some(*expected),
+            Self::Io { .. } => Option::None,
+        }
+    }
+
+    /// 底层设备错误；[`IncompleteError::Unsatisfied`] 返回 `None`。
+    pub const fn io_err(&self) -> Option<&E> {
+        match self {
+            Self::Unsatisfied { .. } => Option::None,
+            Self::Io { err, .. } => Option::Some(err),
+        }
+    }
+}
+
+impl<E> core::fmt::Display for IncompleteError<E>
+where
+    E: core::fmt::Display,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unsatisfied { done, expected } => {
+                write!(f, "incomplete buffered IO: {done} of {expected} elements")
+            }
+            Self::Io { done, err } => {
+                write!(f, "buffered IO failed after {done} elements: {err}")
+            }
+        }
+    }
+}
+
+impl<E> core::error::Error for IncompleteError<E>
+where
+    E: core::error::Error,
+{
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Unsatisfied { .. } => Option::None,
+            Self::Io { err, .. } => err.source(),
+        }
+    }
+}
+
+impl<E> TrTaggedError<ReadErrTag> for IncompleteError<E>
+where
+    E: core::error::Error + TrTaggedError<ReadErrTag>,
+{
+    fn err_tag(&self) -> ReadErrTag {
+        match self {
+            Self::Unsatisfied { .. } => ReadErrTag::Unsatisfied,
+            Self::Io { err, .. } => err.err_tag(),
+        }
+    }
+}
+
+impl<E> TrTaggedError<WriteErrTag> for IncompleteError<E>
+where
+    E: core::error::Error + TrTaggedError<WriteErrTag>,
+{
+    fn err_tag(&self) -> WriteErrTag {
+        match self {
+            Self::Unsatisfied { .. } => WriteErrTag::Unsatisfied,
+            Self::Io { err, .. } => err.err_tag(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

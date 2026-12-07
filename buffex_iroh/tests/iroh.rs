@@ -13,48 +13,18 @@ const PAYLOAD: &[u8] = b"hello from client through ring buffer";
 const RESPONSE: &[u8] = b"hello from server through ring buffer";
 
 async fn write_all(writer: &mut IrohWriter, data: &[u8]) {
-    let mut off = 0usize;
-    while off < data.len() {
-        // 需求必须是「最多剩余字节数」，用的是**含端点**上界的 `no_more_than`。
-        // `less_than(n)` 是严格小于（上界 n-1）：剩余 1 字节时上界为 0，环会拒绝
-        // 借出 0 长度的段（`buffex` 的 `debug_assert!(take > 0)`），循环无法收尾。
-        let demand = Demand::no_more_than(data.len() - off);
-        let Some(mut segm) = TrBuffWrite::write_async(writer, &demand)
-        .await
-        .pick_left() else {
-            panic!("writer returned an error");
-        };
-
-        let n = segm.least_count();
-        segm.move_items_from(&data[off..off + n]);
-        off += n;
-        drop(segm);
+    // 写全循环由 `TrBuffWrite::write_all_async` 负责（`no_more_than` 含端点，
+    // 最后一字节也不会借不到段）。
+    if let Err(err) = writer.write_all_async(data).await {
+        panic!("writer returned an error: {err:?}");
     }
 }
 
 async fn read_exact(reader: &mut IrohReader, len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        // 同 `write_all`：上界用含端点的 `no_more_than`，否则最后一字节永远借不到。
-        let demand = Demand::no_more_than(len - out.len());
-        let res = TrBuffRead::read_async(reader, &demand).await;
-        let right = res.as_ref().pick_right().map(|err| format!("{err:?}"));
-        let Some(mut segm) = res.pick_left() else {
-            panic!(
-                "reader returned an error: {:?}; already read {} bytes",
-                right,
-                out.len(),
-            );
-        };
-
-        let n = segm.least_count();
-        let mut staging: Vec<std::mem::MaybeUninit<u8>> = Vec::with_capacity(n);
-        staging.resize_with(n, std::mem::MaybeUninit::uninit);
-        segm.move_items_to(&mut staging);
-        out.extend(
-            staging.into_iter().map(|m| unsafe { m.assume_init_read() }),
-        );
-        drop(segm);
+    let mut out = vec![0u8; len];
+    // 读满循环由 `TrBuffRead::read_all_async` 负责，无需再自己维护 staging。
+    if let Err(err) = reader.read_all_async(&mut out[..]).await {
+        panic!("reader returned an error: {err:?}");
     }
     out
 }

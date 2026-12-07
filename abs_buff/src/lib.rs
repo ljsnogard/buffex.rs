@@ -29,6 +29,7 @@ pub use convert::{
     IntoBuffWrite,
 };
 pub use demand_::{Demand, DiffT};
+pub use error::IncompleteError;
 pub use peeker_::{TrBuffPeek, TrBuffTryPeek};
 pub use reader_::{TrBuffRead, TrBuffTryRead};
 /// 立即就绪的 `Future`，产出 `SomeOf<S, E>`；实现 `TrInput` / `TrOutput` 时

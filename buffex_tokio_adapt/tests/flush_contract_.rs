@@ -11,10 +11,7 @@ use std::time::Duration;
 
 use buffex_tokio_adapt::{
     BuffWrite, DefaultAllocConfig,
-    x_deps::abs_buff::{
-        self, Demand, TrBuffFlush, TrBuffTryFlush, TrBuffWrite,
-        buffer::TrSegmMut,
-    },
+    x_deps::abs_buff::{TrBuffFlush, TrBuffTryFlush, TrBuffWrite},
 };
 use tokio::io::AsyncReadExt;
 
@@ -29,18 +26,10 @@ fn payload_(len: usize) -> Vec<u8> {
 async fn submit_all_<T>(tx: &mut T, payload: &[u8])
 where
     T: TrBuffWrite<u8> + Unpin,
-    for<'s> T::SegmMut<'s>: abs_buff::buffer::TrSegmMut<'s, u8>,
-    T::Err: core::fmt::Debug,
 {
-    let mut off = 0usize;
-    while off < payload.len() {
-        let demand = Demand::at_least(1);
-        let some = tx.write_async(&demand).await;
-        let mut segm = some.pick_left().expect("应当能借出写段");
-        let moved = segm.move_items_from(&payload[off..]);
-        assert!(moved > 0usize, "借出的写段不应为空");
-        off += moved;
-        drop(segm); // 提交进环
+    // 写全循环由 `TrBuffWrite::write_all_async` 负责。
+    if let Err(err) = tx.write_all_async(payload).await {
+        panic!("提交进环失败：{err}");
     }
 }
 

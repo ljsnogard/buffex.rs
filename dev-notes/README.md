@@ -25,6 +25,11 @@
   `Io { done, err }`）与 `TrBuffWrite::write_all_async`；两者返回
   `Result<usize, IncompleteError<E>>`（不用 `SomeOf`）。不做 `flush_all_async`
   与同步版。范围：`abs_buff`、`buffex.rs`、`smux_v1`。
+- [#2](https://github.com/ljsnogard/buffex.rs/issues/2)
+  `abs_buff: 为 TrBuffRead<T> 提供 drain（排空）扩展方法`
+  — **OPEN / 待讨论**。来源：mptp_rpc #9 / #10；`mptp_smux` 的
+  `drain_to_end_async_` / `drain_to_eof_async_` 提议上提为 `TrBuffRead<T>` 扩展；
+  错误类型、取消返回值与 `TrConsumerState` 缺失时的语义待定稿。
 
 
 ## 文件命名与写作约定

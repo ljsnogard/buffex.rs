@@ -16,6 +16,6 @@
 到本地路径：
 
 ```toml
-[patch."https://gitee.com/lino_snsalias/abs_buff.git"]
+[patch."https://github.com/ljsnogard/buffex.rs.git"]
 abs_buff = { path = "../abs_buff" }
 ```

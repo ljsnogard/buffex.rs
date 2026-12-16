@@ -89,7 +89,7 @@ cargo run --release --bin bench_harness -- --out results/mine.md --peer-dir targ
 不同源会让 Cargo 锁文件冲突，因此本 crate 用
 
 ```toml
-[patch."https://gitee.com/lino_snsalias/buffex.git"]
+[patch."https://github.com/ljsnogard/buffex.rs.git"]
 buffex = { path = "../buffex" }
 ```
 
@@ -141,4 +141,4 @@ cargo test --test e2e_           # 真起两个进程：两组后端 × TCP/UDS 
   `allocator_api` 等 nightly feature。
 * 本 crate 是**独立 workspace**，不应被加入其它 workspace（它同时引用两个适配器）。
 * 依赖全部来自 git / 同仓路径。若本机 `~/.cargo` 已缓存这些 git 源，可以加
-  `--offline` 构建；否则需要能访问 gitee。
+  `--offline` 构建；否则需要能访问 GitHub。

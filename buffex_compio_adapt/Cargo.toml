@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 buffex = { path = "../buffex" }
-mm_ptr = { git = "https://gitee.com/lino_snsalias/mm_ptr.git", branch = "dev/0.2.0" }
+mm_ptr = { git = "https://github.com/ljsnogard/mm_ptr.git", branch = "dev/0.2.0" }
 compio = { version = "0.19.*", features = ["io"] }
 
 [dev-dependencies]

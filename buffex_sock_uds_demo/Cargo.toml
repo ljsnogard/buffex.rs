@@ -14,12 +14,12 @@ license.workspace = true
 [dependencies]
 # `buffex` 与两个适配器都走**本机同级路径**：适配器刚改过「读侧有数据就交付 /
 # 写侧可自驱动」两处语义（`tests/read_semantics_.rs` 钉的就是这两条），那些改动还没推
-# 到 gitee；走 git 依赖只会拿到旧 commit，本仓的特征测试会与实现不符。
+# 到 GitHub；走 git 依赖只会拿到旧 commit，本仓的特征测试会与实现不符。
 # 三者必须与 `buffex` / `mm_ptr` / `abs_art` 同源同分支。
 buffex = { path = "../buffex" }
 buffex_tokio_adapt = { path = "../buffex_tokio_adapt" }
 buffex_compio_adapt = { path = "../buffex_compio_adapt" }
-mm_ptr = { git = "https://gitee.com/lino_snsalias/mm_ptr.git", branch = "dev/0.2.0" }
+mm_ptr = { git = "https://github.com/ljsnogard/mm_ptr.git", branch = "dev/0.2.0" }
 
 compio = { version = "0.19.*", features = ["macros", "net", "runtime", "time"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }

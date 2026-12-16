@@ -12,11 +12,11 @@ futures-lite = "2.6.*"
 # **本线程自驱动**（`BuffWrite::try_new_local`）要的投递点：`abs_art-smol` 的
 # `LocalScope` 就是本线程那条 `LocalExecutor` 的别名（`TrLocalScope::spawn_local`
 # 不要求 `Send`，因此能把「环 → 设备」的泵挂在本线程上跑）。
-abs_art = { git = "https://gitee.com/lino_snsalias/abs_art.git" }
-abs_art-smol = { git = "https://gitee.com/lino_snsalias/abs_art.git" }
+abs_art = { git = "https://github.com/ljsnogard/abs_art.git" }
+abs_art-smol = { git = "https://github.com/ljsnogard/abs_art.git" }
 
 buffex = { path = "../buffex" }
-mm_ptr = { git = "https://gitee.com/lino_snsalias/mm_ptr.git", branch = "dev/0.2.0" }
+mm_ptr = { git = "https://github.com/ljsnogard/mm_ptr.git", branch = "dev/0.2.0" }
 
 [dev-dependencies]
 # 集成测试要一对真实的 UNIX domain socket 设备，以及一个驱动场景的 `block_on`。

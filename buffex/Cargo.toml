@@ -11,9 +11,9 @@ categories = ["algorithms", "no-std"]
 license.workspace = true
 
 [dependencies]
-abs_async_iter = { git = "https://github.com/ljsnogard/abs_async_iter.git" }
+abs_async_iter = { git = "https://github.com/ljsnogard/abs_async_iter.git", branch = "chore/github-deps-b3fc0702" }
 abs_buff = { path = "../abs_buff" }
-atomic_sync = { git = "https://github.com/ljsnogard/abs_sync.rs.git" }
+atomic_sync = { git = "https://github.com/ljsnogard/abs_sync.rs.git", branch = "chore/github-deps-fa674449" }
 
 [dev-dependencies]
 env_logger = { version = "0.11.*" }

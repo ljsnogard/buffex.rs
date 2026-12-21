@@ -9,12 +9,13 @@ use core::{
     mem::MaybeUninit,
     pin::pin,
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
 use alloc::{
     alloc::{AllocError, Allocator, Global},
+    boxed::Box,
     sync::Arc,
     vec,
     vec::Vec,
@@ -31,6 +32,7 @@ use super::{
     Blackhole, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbProducerError, PebbReader,
     PebbWriter,
     page_::{AttachError, PageHandle, PageHeader, READER_MASK, STATE_EVICTING, STATE_SEALED},
+    park_::ParkAsync,
 };
 use crate::test_support_::dual_runtime_test_;
 
@@ -39,11 +41,7 @@ type TestWriter<'a> = PebbWriter<&'a TestPebb, u8, Blackhole, Global>;
 type TestReader<'a> = PebbReader<&'a TestPebb, u8, Blackhole, Global>;
 
 fn new_test_pebb_(max_pages: usize, high_water: Option<usize>) -> TestPebb {
-    let mut cfg = PebbConfig::new(
-        PageSize::try_new(1024usize).expect("1KiB is a valid page size"),
-        max_pages,
-    )
-    .expect("valid max_pages");
+    let mut cfg = PebbConfig::new(PageSize::Z1KB, max_pages).expect("valid max_pages");
     if let Some(high) = high_water {
         cfg = cfg.with_high_water(high).expect("valid high water mark");
     }
@@ -356,6 +354,47 @@ async fn backpressure_wakes_after_reader_release_() {
 
 dual_runtime_test_!(backpressure_wakes_after_reader_release_);
 
+/// 验证等待未来页的 reader 会被新页分配定向唤醒。
+/// - 手段：reader 尚无任何页时 poll 一次 `read_async` 确认 Pending；随后
+///   writer 写入 1 字节触发页分配，再继续 await 同一个 read future。
+/// - 判断：future 完成并读到该字节；说明 Future 等待集合会被新页分配唤醒。
+///
+/// Verify that a reader waiting for a future page is specifically woken by page
+/// allocation.
+/// - Means: poll read_async once before any page exists and observe Pending;
+///   then let the writer write one byte to allocate a page and await the same
+///   read future.
+/// - Criteria: the future completes and yields that byte, proving the Future
+///   wait set is woken by page allocation.
+async fn future_page_reader_wakes_on_allocation_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let demand = Demand::no_more_than(1);
+    let count = {
+        let mut read_fut = pin!(reader.read_async(&demand).into_future());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(read_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "reader with no produced page must wait"
+        );
+
+        write_all_(&mut writer, &[42u8][..]).await;
+
+        let some = read_fut.await;
+        let segment = some
+            .pick_left()
+            .expect("page allocation should wake reader");
+        let count = segment.least_count();
+        drop(segment);
+        count
+    };
+    assert_eq!(count, 1);
+    let got = read_exact_(&mut reader, 1).await;
+    assert_eq!(got, vec![42u8]);
+}
+
+dual_runtime_test_!(future_page_reader_wakes_on_allocation_);
+
 /// 验证 PEBB 核心以及基于 `Arc` 共享句柄的读写端满足 `Send + Sync`。
 /// - 手段：在编译期用泛型断言函数检查 `Pebb`、`PebbReader<Arc<..>>` 和
 ///   `PebbWriter<Arc<..>>`。
@@ -389,7 +428,7 @@ fn allocator_only_sees_whole_pages_() {
         alloc_sizes_: allocs.clone(),
         dealloc_sizes_: deallocs.clone(),
     };
-    let cfg = PebbConfig::new(PageSize::try_new(page_size).unwrap(), 2).unwrap();
+    let cfg = PebbConfig::new(PageSize::new(page_size), 2).unwrap();
     {
         let mut pebb = Pebb::<u8, Blackhole, TestAlloc_>::new_in(cfg, Blackhole::new(), alloc)
             .expect("valid config");
@@ -443,6 +482,16 @@ fn read_and_consume_(reader: &mut TestReader<'_>, limit: usize) -> usize {
     count
 }
 
+struct CountingWake_ {
+    count_: AtomicUsize,
+}
+
+impl std::task::Wake for CountingWake_ {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.count_.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 fn try_write_all_(writer: &mut TestWriter<'_>, data: &[u8]) {
     let mut offset = 0usize;
     while offset < data.len() {
@@ -471,21 +520,38 @@ unsafe impl Allocator for FailingAlloc_ {
 }
 
 /// 验证配置错误：页大小非法、页数太少、零大小元素都被拒绝。
-/// - 手段：分别构造非法 `PageSize`、非法 `PebbConfig`，并用 `()` 作为元素类型。
-/// - 判断：对应调用返回 `Err`，且错误变体匹配。
+/// - 手段：构造低于 1KiB、非 2 的幂以及（64 位下）超过 4GiB 的 `PageSize`，
+///   交给 `Pebb::new`；另构造非法页数配置，并用 `()` 作为元素类型。
+/// - 判断：`PageSize::new` 本身接受该值，`Pebb::new` 返回 `InvalidPageSize`；
+///   其它非法配置分别返回对应错误。
 ///
 /// Validate configuration errors: invalid page size, too few pages, and a
 /// zero-sized item type are rejected.
-/// - Means: construct an invalid PageSize and PebbConfig separately, and try
-///   using () as the item type.
+/// - Means: construct PageSizes below 1KiB, not a power of two, and (on 64-bit)
+///   above 4GiB, then pass them to Pebb::new; separately build an invalid
+///   PebbConfig and use () as the item type.
 /// - Criteria: each call returns Err with the expected variant.
 #[test]
 fn config_errors_() {
-    assert!(matches!(
-        PageSize::try_new(1000usize),
-        Err(super::PebbConfigError::InvalidPageSize { .. })
-    ));
-    let size = PageSize::try_new(1024usize).expect("valid page size");
+    for bytes in [0usize, 1000, 1025] {
+        let bad_cfg = PebbConfig::new(PageSize::new(bytes), 2)
+            .expect("PebbConfig defers page-size validation");
+        assert_eq!(
+            Pebb::<u8>::new(bad_cfg, Blackhole::new()).err(),
+            Some(super::PebbConfigError::InvalidPageSize { bytes })
+        );
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let bytes = 1usize << 33;
+        let bad_cfg = PebbConfig::new(PageSize::new(bytes), 2)
+            .expect("PebbConfig defers page-size validation");
+        assert_eq!(
+            Pebb::<u8>::new(bad_cfg, Blackhole::new()).err(),
+            Some(super::PebbConfigError::InvalidPageSize { bytes })
+        );
+    }
+    let size = PageSize::Z1KB;
     assert!(matches!(
         PebbConfig::new(size, 1),
         Err(super::PebbConfigError::MaxPagesTooSmall { .. })
@@ -495,6 +561,41 @@ fn config_errors_() {
         Pebb::<()>::new(cfg, Blackhole::new()),
         Err(super::PebbConfigError::ZeroSizedItem)
     ));
+}
+
+/// 验证 `PageSize` 的预定义常量、左移/右移与两参数构造。
+/// - 手段：比较若干常量值，执行 `<<`/`>>`、`shl`/`shr` 和赋值位移，并构造一个
+///   低于 1KiB 的原始大小。
+/// - 判断：常量值正确；位移结果与对应常量相等；`PageSize::new(1000)` 本身可构造
+///   （合法性留给 Pebb 工厂判断）。
+///
+/// Verify PageSize constants, shift operations, and infallible construction.
+/// - Means: compare several constants, use <<, >>, shl, shr, and assign-shifts,
+///   and construct a raw size below 1KiB.
+/// - Criteria: constant values match; shifted values equal the corresponding
+///   constants; PageSize::new(1000) is accepted (the factory checks validity).
+#[test]
+fn page_size_consts_and_shifts_() {
+    assert_eq!(PageSize::Z1KB.bytes(), 1024);
+    assert_eq!(PageSize::Z1MB.bytes(), 1 << 20);
+    assert_eq!(PageSize::Z1GB.bytes(), 1 << 30);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(PageSize::Z4GB.bytes(), 1usize << 32);
+
+    const SHIFTED: PageSize = PageSize::Z1KB.shl(2);
+    assert_eq!(SHIFTED, PageSize::Z4KB);
+    assert_eq!(PageSize::Z1KB << 2, PageSize::Z4KB);
+    assert_eq!(PageSize::Z4KB >> 2, PageSize::Z1KB);
+    assert_eq!(PageSize::Z256KB.shl(2), PageSize::Z1MB);
+    assert_eq!(PageSize::Z1MB.shr(10), PageSize::Z1KB);
+
+    let mut size = PageSize::Z1KB;
+    size <<= 2;
+    assert_eq!(size, PageSize::Z4KB);
+    size >>= 2;
+    assert_eq!(size, PageSize::Z1KB);
+
+    assert_eq!(PageSize::new(1000).bytes(), 1000);
 }
 
 /// 验证所有 reader 关闭后生产者可以通过 `TrProducerState` 观察到。
@@ -591,8 +692,7 @@ fn consumer_state_tracks_remaining_until_eof_() {
 ///   max_pages = 2 the third call would instead become Stuffed.
 #[test]
 fn allocation_failure_reports_out_of_memory_() {
-    let cfg = PebbConfig::new(PageSize::try_new(1024).expect("valid page size"), 2)
-        .expect("valid config");
+    let cfg = PebbConfig::new(PageSize::Z1KB, 2).expect("valid config");
     let mut pebb =
         Pebb::<u8, Blackhole, FailingAlloc_>::new_in(cfg, Blackhole::new(), FailingAlloc_)
             .expect("valid config");
@@ -604,6 +704,141 @@ fn allocation_failure_reports_out_of_memory_() {
             Some(PebbProducerError::OutOfMemory)
         ));
     }
+}
+
+/// 验证写端事件不会推进写端的等待代际，而读端事件会推进读端代际。
+/// - 手段：通过 `Arc` 共享句柄拆分 PEBB，记录读/写 epoch；写一个字节并提交；
+///   再次读取两个 epoch。
+/// - 判断：读 epoch 增加，写 epoch 不变；说明写提交只定向通知读端。
+///
+/// Verify that writer events advance only the reader epoch, not the writer
+/// epoch.
+/// - Means: split a PEBB behind Arc, record both epochs, write and commit one
+///   byte, then read both epochs again.
+/// - Criteria: the reader epoch increases while the writer epoch is unchanged,
+///   showing write commits target only readers.
+#[test]
+fn write_commit_only_advances_reader_epoch_() {
+    let cfg = PebbConfig::new(PageSize::Z1KB, 4).expect("valid config");
+    let pebb = Arc::new(Pebb::<u8>::new(cfg, Blackhole::new()).expect("valid PEBB"));
+    // SAFETY: PEBB 仅由这些 Arc 共享所有者持有，不存在 weak，且只构造一个 writer。
+    let (mut writer, _reader) =
+        unsafe { Pebb::split_unchecked(pebb.clone()).expect("split succeeds") };
+    let read_before = pebb.read_epoch_();
+    let write_before = pebb.write_epoch_();
+    {
+        let mut segment = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("write segment");
+        let _ = segment.move_items_from(&[1u8][..]);
+    }
+    assert!(pebb.read_epoch_() > read_before);
+    assert_eq!(pebb.write_epoch_(), write_before);
+}
+
+/// 验证尾页 waiter 的 `offset + Demand.min` 条件键会过滤过早的唤醒。
+/// - 手段：先分配一个空尾页，再以 `at_least(2)` poll 读 future 使其挂起；
+///   写入第 1 个字节后用计数 Waker 检查仍未被唤醒，写第 2 个字节后才应唤醒。
+/// - 判断：第 1 次提交后唤醒计数为 0，第 2 次提交后大于 0，且 future 能读出
+///   长度为 2 的段。
+///
+/// Verify that the tail waiter's offset + Demand.min condition key filters out
+/// premature wakes.
+/// - Means: allocate an empty tail page, park a read future with at_least(2),
+///   then write the first byte and check with a counting Waker that it has not
+///   been woken; the second byte should wake it.
+/// - Criteria: the wake count stays 0 after the first commit, becomes positive
+///   after the second, and the future yields a two-item segment.
+#[test]
+fn tail_waiter_with_higher_min_is_not_woken_early_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    {
+        let _empty = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("allocate an empty tail page");
+    }
+
+    let demand = Demand::at_least(2);
+    let mut read_fut = pin!(reader.read_async(&demand).into_future());
+    let counter = std::sync::Arc::new(CountingWake_ {
+        count_: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(read_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    {
+        let mut segment = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("tail has one free slot");
+        let _ = segment.move_items_from(&[1u8][..]);
+    }
+    assert_eq!(
+        counter.count_.load(Ordering::SeqCst),
+        0,
+        "one byte is not enough for at_least(2)"
+    );
+
+    {
+        let mut segment = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("tail has one free slot");
+        let _ = segment.move_items_from(&[2u8][..]);
+    }
+    assert!(
+        counter.count_.load(Ordering::SeqCst) > 0,
+        "two bytes satisfy at_least(2)"
+    );
+
+    let some = match read_fut.as_mut().poll(&mut cx) {
+        Poll::Ready(some) => some,
+        Poll::Pending => panic!("reader should have been woken"),
+    };
+    let segment = some.pick_left().expect("reader should obtain a segment");
+    assert_eq!(segment.least_count(), 2);
+    drop(segment);
+}
+
+/// 验证等待队列按条件键过滤唤醒，并能跨过固定批次上限唤醒多个节点。
+/// - 手段：构造 100 个带不同 key 的 park future，全部 poll 到挂起；先用
+///   `key < 70` 过滤唤醒，再用 `wake_all_` 唤醒剩余节点。
+/// - 判断：两次唤醒计数分别为 70 和 100；说明批次提取不会遗漏节点。
+///
+/// Verify condition-key filtering and waking more nodes than one batch.
+/// - Means: create 100 parked futures with distinct keys, wake keys < 70, then
+///   wake the rest with wake_all_.
+/// - Criteria: wake counters are 70 and 100 respectively, so batching loses no
+///   node.
+#[test]
+#[allow(clippy::type_complexity)]
+fn wait_queue_filters_by_key_across_batches_() {
+    let epoch = AtomicU64::new(0);
+    let queue = super::park_::WaitQueue::new();
+    let counter = std::sync::Arc::new(CountingWake_ {
+        count_: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut futures: Vec<core::pin::Pin<Box<dyn Future<Output = bool> + '_>>> =
+        Vec::with_capacity(100);
+    for key in 0u64..100 {
+        let future = ParkAsync::new_(&epoch, &queue, 0, key).into_future();
+        futures.push(Box::pin(future));
+    }
+    for future in &mut futures {
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+    }
+
+    queue.wake_where_(|key| key < 70);
+    assert_eq!(counter.count_.load(Ordering::SeqCst), 70);
+    queue.wake_all_();
+    assert_eq!(counter.count_.load(Ordering::SeqCst), 100);
+    drop(futures);
 }
 
 /// 验证页头状态字在 reader 计数满或页处于 `EVICTING` 时拒绝登记。

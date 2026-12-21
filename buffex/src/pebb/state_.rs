@@ -18,7 +18,7 @@ use core::{
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 
 use super::{
-    config_::{PebbConfig, PebbConfigError},
+    config_::{PebbConfig, PebbConfigError, validate_page_size_},
     error_::PebbConsumerError,
     hib_::{Blackhole, PageSpec, TrHibernator, TrHibernatorRead},
     page_::{
@@ -412,7 +412,7 @@ where
 ///
 /// ```
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let _ = pebb;
 /// ```
@@ -431,15 +431,25 @@ where
     /// 已校验的整页分配布局；供 `A::allocate`/`deallocate` 使用。
     page_layout_: CoreLayout,
 
-    // FIXME: 若 Pebb 活在栈上， ParkFuture 所在的线程崩溃，这个 WaitQueue 还安全吗？
-    // 不要重新发明 wait queue，想使用 CooperativeRwlock arena 版又不想使用 AllocatorClone 的约束，
-    // 可以考虑用 &Allocator 来作为 rwlock 的 Allocator。要么直接采用 AllocatorClone 。
-    waits_: WaitQueue,
-    epoch_: AtomicU64, // FIXME: 这个 epoch 的设计用途是什么，为什么需要它？
+    /// 读端按等待原因拆分的零分配等待集合。
+    ///
+    /// 节点仍内嵌在 `ParkFuture` 中；安全前提和待定的 Arena 方案见 issue #3。
+    read_tail_waits_: WaitQueue,
+    read_evict_waits_: WaitQueue,
+    read_future_waits_: WaitQueue,
+    read_epoch_: AtomicU64,
+    /// 写端只有一个 writer，等待集合至多一个节点，但复用同一个 `WaitQueue`。
+    write_waits_: WaitQueue,
+    write_epoch_: AtomicU64,
     producer_closed_: AtomicBool,
     live_readers_: AtomicUsize,
 
-    // FIXME: 为什么这里不能直接 AtomicU64, 或者放在 CoreState? 这个参数背后到底是什么算法，运行效率是哪个O(N)？
+    /// 上一次发布给 hibernator 的 retain floor，以及发布串行化锁。
+    ///
+    /// `recompute_retain_floor_` 会扫描页帧链表（O(max_pages)）；这里只保存
+    /// 上次发布值，避免重复调用外部 hibernator。不能用裸 `AtomicU64` 取代：
+    /// 多个 reader 线程可能并发发布，需要保证外部 `set_retain_floor` 回调按
+    /// 顺序执行；也不能放进 `CoreState` 后在核心锁内调用外部 hibernator。
     retain_pub_: SpinningMutexOwned<Option<PageNo>>,
 }
 
@@ -450,12 +460,15 @@ where
 {
     /// 用全局分配器构造 PEBB。
     ///
+    /// 页大小必须是 1KiB..=4GiB 之间的 2 的幂，否则返回
+    /// [`PebbConfigError::InvalidPageSize`]。
+    ///
     /// # Examples
     ///
     /// ```
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
     /// let _ = pebb;
     /// ```
@@ -472,7 +485,9 @@ where
 {
     /// 用指定分配器构造 PEBB。
     ///
-    /// 只向分配器申请整页大小的内存，不要求 `A: Clone` 或 `A: Default`。
+    /// 页大小必须是 1KiB..=4GiB 之间的 2 的幂，否则返回
+    /// [`PebbConfigError::InvalidPageSize`]。只向分配器申请整页大小的内存，
+    /// 不要求 `A: Clone` 或 `A: Default`。
     ///
     /// # Examples
     ///
@@ -481,7 +496,7 @@ where
     /// use alloc::alloc::Global;
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let pebb = Pebb::<u8, Blackhole, Global>::new_in(
     ///     cfg, Blackhole::new(), Global,
     /// ).unwrap();
@@ -489,6 +504,7 @@ where
     /// ```
     pub fn new_in(config: PebbConfig, hibernator: H, alloc: A) -> Result<Self, PebbConfigError> {
         let page_size = config.page_size_().bytes();
+        validate_page_size_(config.page_size_())?;
         let capacity = page_capacity_::<T>(page_size)?;
         let page_layout = CoreLayout::from_size_align(page_size, page_align_::<T>())
             .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
@@ -501,8 +517,12 @@ where
             core_: SpinningMutexOwned::new_owned(core),
             alloc_: alloc,
             page_layout_: page_layout,
-            waits_: WaitQueue::new(),
-            epoch_: AtomicU64::new(0),
+            read_tail_waits_: WaitQueue::new(),
+            read_evict_waits_: WaitQueue::new(),
+            read_future_waits_: WaitQueue::new(),
+            read_epoch_: AtomicU64::new(0),
+            write_waits_: WaitQueue::new(),
+            write_epoch_: AtomicU64::new(0),
             producer_closed_: AtomicBool::new(false),
             live_readers_: AtomicUsize::new(0),
             retain_pub_: SpinningMutexOwned::new_owned(Option::Some(0)),
@@ -532,7 +552,7 @@ where
     /// use alloc::sync::Arc;
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
     /// let pebb = Arc::new(Pebb::<u8>::new(cfg, Blackhole::new()).unwrap());
     /// let (writer, reader) = unsafe {
     ///     Pebb::<u8>::split_unchecked(pebb).expect("split succeeds")
@@ -561,7 +581,7 @@ where
     /// use abs_buff::buffer::TrSegmMut;
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
     /// let (mut writer, _reader) = pebb.split().unwrap();
     /// let mut seg = writer
@@ -619,16 +639,36 @@ where
         self.hib_writer_.get()
     }
 
-    pub(crate) fn epoch_(&self) -> u64 {
-        self.epoch_.load(Ordering::Acquire)
+    pub(crate) fn read_epoch_(&self) -> u64 {
+        self.read_epoch_.load(Ordering::Acquire)
     }
 
-    pub(crate) fn epoch_ref_(&self) -> &AtomicU64 {
-        &self.epoch_
+    pub(crate) fn read_epoch_ref_(&self) -> &AtomicU64 {
+        &self.read_epoch_
     }
 
-    pub(crate) fn waits_ref_(&self) -> &WaitQueue {
-        &self.waits_
+    pub(crate) fn write_epoch_(&self) -> u64 {
+        self.write_epoch_.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn write_epoch_ref_(&self) -> &AtomicU64 {
+        &self.write_epoch_
+    }
+
+    pub(crate) fn read_tail_waits_(&self) -> &WaitQueue {
+        &self.read_tail_waits_
+    }
+
+    pub(crate) fn read_evict_waits_(&self) -> &WaitQueue {
+        &self.read_evict_waits_
+    }
+
+    pub(crate) fn read_future_waits_(&self) -> &WaitQueue {
+        &self.read_future_waits_
+    }
+
+    pub(crate) fn write_waits_(&self) -> &WaitQueue {
+        &self.write_waits_
     }
 
     pub(crate) fn items_per_page_(&self) -> usize {
@@ -710,9 +750,38 @@ where
         self.producer_closed_.load(Ordering::Acquire)
     }
 
-    pub(crate) fn notify_all_(&self) {
-        self.epoch_.fetch_add(1, Ordering::Release);
-        self.waits_.wake_all_();
+    pub(crate) fn notify_read_tail_(&self) {
+        self.read_epoch_.fetch_add(1, Ordering::Release);
+        self.read_tail_waits_.wake_all_();
+    }
+
+    /// 提交追加到当前尾页的数据；只唤醒等待阈值已经满足的尾页 waiter。
+    pub(crate) fn notify_read_tail_commit_(&self, written: usize) {
+        let threshold = written as u64;
+        self.read_epoch_.fetch_add(1, Ordering::Release);
+        self.read_tail_waits_.wake_where_(|key| key <= threshold);
+    }
+
+    pub(crate) fn notify_read_evict_(&self, page: PageNo) {
+        self.read_epoch_.fetch_add(1, Ordering::Release);
+        self.read_evict_waits_.wake_where_(|key| key == page);
+    }
+
+    pub(crate) fn notify_read_future_(&self, next_page: PageNo) {
+        self.read_epoch_.fetch_add(1, Ordering::Release);
+        self.read_future_waits_.wake_where_(|key| key < next_page);
+    }
+
+    pub(crate) fn notify_read_all_(&self) {
+        self.read_epoch_.fetch_add(1, Ordering::Release);
+        self.read_tail_waits_.wake_all_();
+        self.read_evict_waits_.wake_all_();
+        self.read_future_waits_.wake_all_();
+    }
+
+    pub(crate) fn notify_writer_(&self) {
+        self.write_epoch_.fetch_add(1, Ordering::Release);
+        self.write_waits_.wake_all_();
     }
 
     pub(crate) fn publish_retain_(&self) {
@@ -756,12 +825,13 @@ where
                 }
             }
         });
+        self.notify_read_evict_(handle.page_);
         if recycle {
             self.recycle_frame_(handle);
         } else {
             self.publish_retain_();
+            self.notify_writer_();
         }
-        self.notify_all_();
     }
 
     /// 把已确认无人访问的页帧标记为可复用，并 drop 其中的 `T`。
@@ -779,7 +849,7 @@ where
             s.recompute_retain_floor_();
         });
         self.publish_retain_();
-        self.notify_all_();
+        self.notify_writer_();
     }
 
     /// 同步封生产端：封尾页、置 closed 并通知所有等待者。
@@ -790,7 +860,8 @@ where
             self.producer_closed_.store(true, Ordering::Release);
         });
         self.publish_retain_();
-        self.notify_all_();
+        self.notify_read_all_();
+        self.notify_writer_();
     }
 }
 

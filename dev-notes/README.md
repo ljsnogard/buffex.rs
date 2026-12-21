@@ -32,10 +32,11 @@
   错误类型、取消返回值与 `TrConsumerState` 缺失时的语义待定稿。
 - [#3](https://github.com/ljsnogard/buffex.rs/issues/3)
   `pebb: 首版实现设计评审（hibernator 拆分 / allocator 移锁 / reader 关闭状态 / WaitQueue）`
-  — **OPEN / 待讨论**。记录首版 FIXME 的结论与待决项：已定拆分 hibernator 写端/读端、
-  allocator 移出核心锁、所有 reader 关闭需由生产者通过 `TrProducerState` 观察且需要
-  `TrConsumerState`、暂不强制 `PageHandle` 只由 `PebbWriter` 持有；WaitQueue 在其它线程
-  栈节点续存/析构时的安全问题与是否复用 CooperativeRwLock Arena 仍待定。
+  — **OPEN / 已实现，待评审**。`feat/pebb` 完成 hibernator 写端/读端拆分、`PageSpec`
+  显式化、allocator 移出核心锁、`TrProducerState`/`TrConsumerState` 与 reader 关闭状态；
+  `feat/pebb-wait-queue` 完成读端按等待原因拆队列、读写独立 epoch、条件过滤与定向唤醒，
+  并加入“PEBB 广播 vs 复制到多个 Ring”的访问效率基准；详细决议/结果见 issue 评论。
+  等待节点在非正常线程终止下的安全方案与 `retain_pub_` 的发布锁优化仍待定。
 
 
 ## 文件命名与写作约定

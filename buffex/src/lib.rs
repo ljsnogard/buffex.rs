@@ -17,8 +17,6 @@ extern crate std;
 // `alloc` 只是语言层面的 crate，最终是否需要分配器由链接方决定。
 extern crate alloc;
 
-// pub mod channels;
-// pub mod circular_buff;
 pub mod pebb;
 pub mod ring;
 

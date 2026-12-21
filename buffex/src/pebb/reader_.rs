@@ -47,7 +47,7 @@ type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 /// ```
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let (_writer, reader) = pebb.split().unwrap();
 /// let _clone = reader.try_clone().unwrap();
@@ -126,7 +126,7 @@ where
     /// ```
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
     /// let (_writer, reader) = pebb.split().unwrap();
     /// let cloned = reader.try_clone().expect("第一份克隆应成功");
@@ -293,7 +293,6 @@ where
     if demand.min().unwrap_or(0) > cap {
         return ReadDecision_::Error(PebbConsumerError::Unsatisfiable);
     }
-
     loop {
         // 先把已经离开的页释放，或把游标推进到下一页；这些操作都要求没有
         // 活着的段借用（调用发生在 read 入口，段已 drop）。
@@ -522,14 +521,14 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SegmRef<'f>
-        = PebbSegmRef<'f, S, T, H, A>
-    where
-        Self: 'f;
+    type SegmRef<'f> = PebbSegmRef<'f, S, T, H, A> where Self: 'f;
 
     type Err = PebbConsumerError<H::Error>;
 
-    fn try_read<'f>(&'f mut self, demand: &Demand<usize>) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
+    fn try_read<'f>(
+        &'f mut self,
+        demand: &Demand<usize>,
+    ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         self.try_read_(demand)
     }
 }
@@ -541,12 +540,12 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type ReadAsync<'f>
-        = PebbReadAsync<'f, 'f, S, T, H, A>
-    where
-        Self: 'f;
+    type ReadAsync<'f> = PebbReadAsync<'f, 'f, S, T, H, A> where Self: 'f;
 
-    fn read_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::ReadAsync<'f> {
+    fn read_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> Self::ReadAsync<'f> {
         PebbReadAsync::new(self, demand)
     }
 }

@@ -18,7 +18,7 @@ use core::{
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 
 use super::{
-    config_::{PebbConfig, PebbConfigError},
+    config_::{PebbConfig, PebbConfigError, validate_page_size_},
     error_::PebbConsumerError,
     hib_::{Blackhole, PageSpec, TrHibernator, TrHibernatorRead},
     page_::{
@@ -412,7 +412,7 @@ where
 ///
 /// ```
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let _ = pebb;
 /// ```
@@ -460,12 +460,15 @@ where
 {
     /// 用全局分配器构造 PEBB。
     ///
+    /// 页大小必须是 1KiB..=4GiB 之间的 2 的幂，否则返回
+    /// [`PebbConfigError::InvalidPageSize`]。
+    ///
     /// # Examples
     ///
     /// ```
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
     /// let _ = pebb;
     /// ```
@@ -482,7 +485,9 @@ where
 {
     /// 用指定分配器构造 PEBB。
     ///
-    /// 只向分配器申请整页大小的内存，不要求 `A: Clone` 或 `A: Default`。
+    /// 页大小必须是 1KiB..=4GiB 之间的 2 的幂，否则返回
+    /// [`PebbConfigError::InvalidPageSize`]。只向分配器申请整页大小的内存，
+    /// 不要求 `A: Clone` 或 `A: Default`。
     ///
     /// # Examples
     ///
@@ -491,7 +496,7 @@ where
     /// use alloc::alloc::Global;
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let pebb = Pebb::<u8, Blackhole, Global>::new_in(
     ///     cfg, Blackhole::new(), Global,
     /// ).unwrap();
@@ -499,6 +504,7 @@ where
     /// ```
     pub fn new_in(config: PebbConfig, hibernator: H, alloc: A) -> Result<Self, PebbConfigError> {
         let page_size = config.page_size_().bytes();
+        validate_page_size_(config.page_size_())?;
         let capacity = page_capacity_::<T>(page_size)?;
         let page_layout = CoreLayout::from_size_align(page_size, page_align_::<T>())
             .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
@@ -546,7 +552,7 @@ where
     /// use alloc::sync::Arc;
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
     /// let pebb = Arc::new(Pebb::<u8>::new(cfg, Blackhole::new()).unwrap());
     /// let (writer, reader) = unsafe {
     ///     Pebb::<u8>::split_unchecked(pebb).expect("split succeeds")
@@ -575,7 +581,7 @@ where
     /// use abs_buff::buffer::TrSegmMut;
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
     /// let (mut writer, _reader) = pebb.split().unwrap();
     /// let mut seg = writer

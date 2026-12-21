@@ -1,44 +1,76 @@
 //! PEBB 配置：页大小、页数上限与警戒水位。
 
-use core::fmt;
+use core::{
+    fmt,
+    ops::{Shl, ShlAssign, Shr, ShrAssign},
+};
 
-/// 单页分配的字节数，必须是 1KiB..=4GiB 之间的 2 的幂。
+/// 单页分配的字节数（包含页头）。
 ///
-/// 该大小**包含页头**；页头之后的数据区按元素类型对齐划分。
+/// `PageSize` 只是字节数的轻量包装；页大小是否落在 1KiB..=4GiB 之间、是否为
+/// 2 的幂，由 PEBB 的工厂方法在构造时校验。预定义常量、[`new`](Self::new) 和
+/// 左移/右移操作都可用于构造或缩放页大小。
+/// `<<`/`>>` 运算符用于运行时；需要在常量上下文中位移时使用
+/// [`shl`](Self::shl)/[`shr`](Self::shr)。
 ///
 /// # Examples
 ///
 /// ```
 /// use buffex::pebb::PageSize;
 ///
-/// let size = PageSize::try_new(1024).expect("valid page size");
-/// assert_eq!(size.bytes(), 1024);
+/// assert_eq!(PageSize::Z1KB.bytes(), 1024);
+/// assert_eq!(PageSize::Z1MB.bytes(), 1 << 20);
+/// assert_eq!(PageSize::Z1KB << 1, PageSize::Z2KB);
+/// assert_eq!(PageSize::Z2KB >> 1, PageSize::Z1KB);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageSize(usize);
 
 impl PageSize {
-    /// 允许的最小页大小（1KiB）。
+    /// PEBB 工厂接受的最小页大小（1KiB）。
     pub const MIN_BYTES: usize = 1024;
-    /// 允许的最大页大小（4GiB，按 `u64` 表示以便 32 位平台也能编译）。
+    /// PEBB 工厂接受的最大页大小（4GiB，按 `u64` 表示以便 32 位平台也能编译）。
     pub const MAX_BYTES: u64 = 1u64 << 32;
 
-    /// 从字节数构造页大小。
+    /// 1KiB 页大小。
+    pub const Z1KB: Self = Self(1usize << 10);
+    /// 4KiB 页大小。
+    pub const Z4KB: Self = Self(1usize << 12);
+    /// 16KiB 页大小。
+    pub const Z16KB: Self = Self(1usize << 14);
+    /// 64KiB 页大小。
+    pub const Z64KB: Self = Self(1usize << 16);
+    /// 256KiB 页大小。
+    pub const Z256KB: Self = Self(1usize << 18);
+    /// 1MiB 页大小。
+    pub const Z1MB: Self = Self(1usize << 20);
+    /// 4MiB 页大小。
+    pub const Z4MB: Self = Self(1usize << 22);
+    /// 16MiB 页大小。
+    pub const Z16MB: Self = Self(1usize << 24);
+    /// 64MiB 页大小。
+    pub const Z64MB: Self = Self(1usize << 26);
+    /// 256MiB 页大小。
+    pub const Z256MB: Self = Self(1usize << 28);
+    /// 1GiB 页大小。
+    pub const Z1GB: Self = Self(1usize << 30);
+    /// 4GiB 页大小（仅 64 位平台可表示）。
+    #[cfg(target_pointer_width = "64")]
+    pub const Z4GB: Self = Self(1usize << 32);
+
+    /// 从字节数构造页大小，不做合法性校验。
     ///
     /// # Examples
     ///
     /// ```
     /// use buffex::pebb::PageSize;
     ///
-    /// let size = PageSize::try_new(4096usize).expect("4KiB 是合法的页大小");
-    /// assert_eq!(size.bytes(), 4096usize);
-    /// assert!(PageSize::try_new(1000usize).is_err());
+    /// let size = PageSize::new(4096);
+    /// assert_eq!(size.bytes(), 4096);
+    /// assert_eq!(PageSize::new(1000).bytes(), 1000);
     /// ```
-    pub fn try_new(bytes: usize) -> Result<Self, PebbConfigError> {
-        if bytes < Self::MIN_BYTES || (bytes as u64) > Self::MAX_BYTES || !bytes.is_power_of_two() {
-            return Result::Err(PebbConfigError::InvalidPageSize { bytes });
-        }
-        Result::Ok(PageSize(bytes))
+    pub const fn new(bytes: usize) -> Self {
+        PageSize(bytes)
     }
 
     /// 返回页大小（字节，含页头）。
@@ -47,21 +79,89 @@ impl PageSize {
     ///
     /// ```
     /// use buffex::pebb::PageSize;
-    /// let size = PageSize::try_new(2048).unwrap();
-    /// assert_eq!(size.bytes(), 2048);
+    /// assert_eq!(PageSize::Z1KB.bytes(), 1024);
     /// ```
     pub const fn bytes(self) -> usize {
         self.0
     }
+
+    /// 左移 `bits` 位（乘以 2 的 `bits` 次方），可在常量上下文中使用。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use buffex::pebb::PageSize;
+    /// assert_eq!(PageSize::Z1KB.shl(2), PageSize::Z4KB);
+    /// ```
+    pub const fn shl(self, bits: u32) -> Self {
+        PageSize(self.0 << bits)
+    }
+
+    /// 右移 `bits` 位（除以 2 的 `bits` 次方），可在常量上下文中使用。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use buffex::pebb::PageSize;
+    /// assert_eq!(PageSize::Z4KB.shr(2), PageSize::Z1KB);
+    /// ```
+    pub const fn shr(self, bits: u32) -> Self {
+        PageSize(self.0 >> bits)
+    }
+}
+
+impl Shl<u32> for PageSize {
+    type Output = Self;
+
+    fn shl(self, rhs: u32) -> Self::Output {
+        PageSize(self.0 << rhs)
+    }
+}
+
+impl Shr<u32> for PageSize {
+    type Output = Self;
+
+    fn shr(self, rhs: u32) -> Self::Output {
+        PageSize(self.0 >> rhs)
+    }
+}
+
+impl ShlAssign<u32> for PageSize {
+    fn shl_assign(&mut self, rhs: u32) {
+        *self = PageSize(self.0 << rhs);
+    }
+}
+
+impl ShrAssign<u32> for PageSize {
+    fn shr_assign(&mut self, rhs: u32) {
+        *self = PageSize(self.0 >> rhs);
+    }
+}
+
+/// 校验 PEBB 工厂收到的页大小。
+///
+/// `PageSize` 本身允许表示任意 `usize`；1KiB..=4GiB 与 2 的幂约束只在这里检查。
+pub(crate) fn validate_page_size_(page_size: PageSize) -> Result<(), PebbConfigError> {
+    let bytes = page_size.bytes();
+    if bytes < PageSize::MIN_BYTES
+        || (bytes as u64) > PageSize::MAX_BYTES
+        || !bytes.is_power_of_two()
+    {
+        return Result::Err(PebbConfigError::InvalidPageSize { bytes });
+    }
+    Result::Ok(())
 }
 
 /// PEBB 的构造配置。
+///
+/// `PebbConfig::new` 只校验页数上限；页大小是否满足 1KiB..=4GiB 且为 2 的幂
+/// 由 [`Pebb`](super::Pebb) 的工厂方法在构造时校验。
 ///
 /// # Examples
 ///
 /// ```
 /// use buffex::pebb::{PageSize, PebbConfig};
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let _ = cfg;
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +181,7 @@ impl PebbConfig {
     /// ```
     /// use buffex::pebb::{PageSize, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// assert!(cfg.with_high_water(4).is_ok());
     /// ```
     pub fn new(page_size: PageSize, max_pages: usize) -> Result<Self, PebbConfigError> {
@@ -102,11 +202,11 @@ impl PebbConfig {
     /// ```
     /// use buffex::pebb::{PageSize, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8)
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8)
     ///     .unwrap()
     ///     .with_high_water(6);
     /// assert!(cfg.is_ok());
-    /// let bad = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8)
+    /// let bad = PebbConfig::new(PageSize::Z1KB, 8)
     ///     .unwrap()
     ///     .with_high_water(8);
     /// assert!(bad.is_err());
@@ -140,15 +240,16 @@ impl PebbConfig {
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::{PageSize, PebbConfigError};
+/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig, PebbConfigError};
+/// let cfg = PebbConfig::new(PageSize::new(1000), 2).expect("max_pages 合法");
 /// assert!(matches!(
-///     PageSize::try_new(1000),
-///     Err(PebbConfigError::InvalidPageSize { .. }),
+///     Pebb::<u8>::new(cfg, Blackhole::new()),
+///     Err(PebbConfigError::InvalidPageSize { bytes: 1000 }),
 /// ));
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PebbConfigError {
-    /// 页大小不是 1KiB..=4GiB 之间的 2 的幂。
+    /// Pebb 工厂方法收到的页大小不是 1KiB..=4GiB 之间的 2 的幂。
     InvalidPageSize {
         /// 调用方给出的字节数。
         bytes: usize,

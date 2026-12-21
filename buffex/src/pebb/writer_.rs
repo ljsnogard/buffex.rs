@@ -37,7 +37,7 @@ type WriterMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 /// use abs_buff::buffer::TrSegmMut;
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let (mut writer, _reader) = pebb.split().unwrap();
 /// let mut seg = writer
@@ -514,13 +514,14 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SegmMut<'f>
-        = PebbSegmMut<'f, S, T, H, A>
-    where
-        Self: 'f;
+    type SegmMut<'f> = PebbSegmMut<'f, S, T, H, A> where Self: 'f;
+
     type Err = PebbProducerError<H::Error>;
 
-    fn try_write<'f>(&'f mut self, demand: &Demand<usize>) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
+    fn try_write<'f>(
+        &'f mut self,
+        demand: &Demand<usize>,
+    ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         self.try_write_(demand)
     }
 }
@@ -532,12 +533,12 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type WriteAsync<'f>
-        = PebbWriteAsync<'f, 'f, S, T, H, A>
-    where
-        Self: 'f;
+    type WriteAsync<'f> = PebbWriteAsync<'f, 'f, S, T, H, A> where Self: 'f;
 
-    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
+    fn write_async<'f>(
+        &'f mut self,
+        demand: &'f Demand<usize>,
+    ) -> Self::WriteAsync<'f> {
         PebbWriteAsync::new(self, demand)
     }
 }
@@ -593,19 +594,13 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type FlushAsync<'f>
-        = PebbFlushAsync<'f, 'f, S, T, H, A>
-    where
-        Self: 'f;
+    type FlushAsync<'f> = PebbFlushAsync<'f, 'f, S, T, H, A> where Self: 'f;
 
     fn flush_async(&mut self) -> Self::FlushAsync<'_> {
         PebbFlushAsync::new(self)
     }
 
-    type CloseAsync<'f>
-        = PebbCloseAsync<'f, 'f, S, T, H, A>
-    where
-        Self: 'f;
+    type CloseAsync<'f> = PebbCloseAsync<'f, 'f, S, T, H, A> where Self: 'f;
 
     fn close_async(&mut self) -> Self::CloseAsync<'_> {
         PebbCloseAsync::new(self)

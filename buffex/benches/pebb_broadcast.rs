@@ -109,13 +109,10 @@ fn make_ring_pair_() -> (BenchRingWriter, BenchRingReader) {
 }
 
 fn make_pebb_pair_(reader_count: usize) -> (BenchPebbWriter, Vec<BenchPebbReader>) {
-    let cfg = PebbConfig::new(
-        PageSize::try_new(PEBB_PAGE_SIZE).expect("valid page size"),
-        PEBB_MAX_PAGES,
-    )
-    .expect("valid PEBB config")
-    .with_high_water(PEBB_HIGH_WATER)
-    .expect("valid high water");
+    let cfg = PebbConfig::new(PageSize::Z64KB, PEBB_MAX_PAGES)
+        .expect("valid PEBB config")
+        .with_high_water(PEBB_HIGH_WATER)
+        .expect("valid high water");
     let pebb = Arc::new(
         Pebb::<u8, Blackhole, PoolAlloc_>::new_in(
             cfg,

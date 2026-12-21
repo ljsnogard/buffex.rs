@@ -1,0 +1,524 @@
+//! PEBB writer：写段、满页淘汰、水位背压、flush/close。
+
+use core::{borrow::Borrow, marker::PhantomData, mem::MaybeUninit, slice};
+
+use alloc::alloc::Allocator;
+
+use abs_buff::{
+    Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite, gen_may_cancel_future,
+    x_deps::{abs_cancel, anylr},
+};
+use abs_cancel::{TrCancellationToken, TrMayCancel};
+use anylr::SomeOf;
+
+use super::{
+    error_::PebbProducerError,
+    hib_::TrHibernator,
+    page_::{PageHandle, STATE_SEALED, STATE_WRITING},
+    park_::ParkAsync,
+    segm_::PebbSegmMut,
+    state_::Pebb,
+};
+
+type WriterMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
+
+/// PEBB 写端。
+///
+/// writer 的 `write_async` 会在需要时推进淘汰（把满页写入 hibernator），
+/// 并在页帧不足时挂起等待；同步 `try_write` 不驱动异步淘汰，必要时返回
+/// [`PebbProducerError::Stuffed`]。
+///
+/// # Examples
+///
+/// ```
+/// use abs_buff::{Demand, TrBuffTryWrite};
+/// use abs_buff::buffer::TrSegmMut;
+/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+///
+/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
+/// let (mut writer, _reader) = pebb.split().unwrap();
+/// let mut seg = writer
+///     .try_write(&Demand::no_more_than(1))
+///     .pick_left()
+///     .unwrap();
+/// let _ = seg.move_items_from(&[1u8][..]);
+/// ```
+pub struct PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    shared_: S,
+    _marker_: WriterMarker_<T, H, A>,
+}
+
+impl<S, T, H, A> PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    pub(crate) fn new_(shared: S) -> Self {
+        PebbWriter {
+            shared_: shared,
+            _marker_: PhantomData,
+        }
+    }
+
+    fn shared_ref_(&self) -> &Pebb<T, H, A> {
+        self.shared_.borrow()
+    }
+
+    pub(crate) fn commit_write_(&mut self, page: PageHandle<T>, amount: usize) {
+        debug_assert!(amount <= self.shared_ref_().capacity_());
+        page.header_()
+            .written_
+            .fetch_add(amount as u32, core::sync::atomic::Ordering::Release);
+        self.shared_ref_().notify_all_();
+    }
+
+    fn write_decision_(
+        &mut self,
+        demand: &Demand<usize>,
+        allow_start_evict: bool,
+    ) -> WriteDecision_<T, H::Error> {
+        let pebb = self.shared_ref_();
+        let cap = pebb.capacity_();
+        if demand.is_empty() {
+            return WriteDecision_::Error(PebbProducerError::Unsatisfiable);
+        }
+        if demand.min().unwrap_or(0) > cap {
+            return WriteDecision_::Error(PebbProducerError::Unsatisfiable);
+        }
+        let mut changed = false;
+        let decision = pebb.with_core_(|s| {
+            if pebb.is_closed_() {
+                return WriteDecision_::Error(PebbProducerError::Closing);
+            }
+            if let Option::Some(handle) = s.evicting_ {
+                return WriteDecision_::DriveEviction(handle);
+            }
+
+            if let Option::Some(tail) = s.tail_ {
+                if tail.state_() == STATE_WRITING && tail.written_() >= cap {
+                    match tail.try_transition_(STATE_WRITING, STATE_SEALED) {
+                        Result::Ok(_) => {
+                            s.tail_ = Option::None;
+                            changed = true;
+                        }
+                        Result::Err(_) => {
+                            return WriteDecision_::Wait;
+                        }
+                    }
+                } else if tail.state_() != STATE_WRITING {
+                    s.tail_ = Option::None;
+                }
+            }
+
+            if let Option::Some(tail) = s.tail_ {
+                let written = tail.written_();
+                if written < cap {
+                    let avail = cap - written;
+                    let max = demand.max().unwrap_or(usize::MAX);
+                    let take = core::cmp::min(avail, max);
+                    if take == 0 {
+                        return WriteDecision_::Error(PebbProducerError::Stuffed);
+                    }
+                    return WriteDecision_::Hot {
+                        handle_: tail,
+                        start_: written,
+                        take_: take,
+                    };
+                }
+                return WriteDecision_::Wait;
+            }
+
+            if s.hot_len_() >= s.high_water_ {
+                if allow_start_evict {
+                    if let Option::Some(handle) = s.start_eviction_() {
+                        changed = true;
+                        return WriteDecision_::DriveEviction(handle);
+                    }
+                } else {
+                    return WriteDecision_::Wait;
+                }
+            }
+
+            match s.new_page_() {
+                Result::Ok(handle) => {
+                    changed = true;
+                    let max = demand.max().unwrap_or(usize::MAX);
+                    let take = core::cmp::min(cap, max);
+                    if take == 0 {
+                        return WriteDecision_::Error(PebbProducerError::Stuffed);
+                    }
+                    WriteDecision_::Hot {
+                        handle_: handle,
+                        start_: 0,
+                        take_: take,
+                    }
+                }
+                Result::Err(()) => WriteDecision_::Wait,
+            }
+        });
+        if changed {
+            pebb.publish_retain_();
+            pebb.notify_all_();
+        }
+        decision
+    }
+
+    fn try_write_<'f>(
+        &'f mut self,
+        demand: &Demand<usize>,
+    ) -> SomeOf<PebbSegmMut<'f, S, T, H, A>, PebbProducerError<H::Error>> {
+        match self.write_decision_(demand, false) {
+            WriteDecision_::Hot {
+                handle_,
+                start_,
+                take_,
+            } => {
+                // SAFETY: 页面由 writer 的尾页所有权钉住，`start_+take_`
+                // 不超过该页容量；返回的写段只在本次 `&mut self` 借用期间
+                // 有效。
+                let slice = unsafe {
+                    let ptr = handle_.data_.as_ptr().add(start_).cast::<MaybeUninit<T>>();
+                    slice::from_raw_parts_mut(ptr, take_)
+                };
+                SomeOf::new_left(PebbSegmMut::new_(slice, handle_, self))
+            }
+            WriteDecision_::DriveEviction(_) | WriteDecision_::Wait => {
+                SomeOf::new_right(PebbProducerError::Stuffed)
+            }
+            WriteDecision_::Error(err) => SomeOf::new_right(err),
+        }
+    }
+
+    fn pending_evict_(&self) -> Option<PageHandle<T>> {
+        self.shared_ref_().with_core_(|s| s.evicting_)
+    }
+}
+
+impl<S, T, H, A> Drop for PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    fn drop(&mut self) {
+        // writer 句柄本身不持有核心状态；它在退出时保留尾页与待淘汰状态，
+        // 以便重新 split 出的 writer 或被取消的异步调用继续推进。
+    }
+}
+
+enum WriteDecision_<T, E> {
+    Hot {
+        handle_: PageHandle<T>,
+        start_: usize,
+        take_: usize,
+    },
+    DriveEviction(PageHandle<T>),
+    Wait,
+    Error(PebbProducerError<E>),
+}
+
+#[gen_may_cancel_future(PebbWrite, pub, new(pub(super)))]
+async fn pebb_write_async<'f, S, T, H, A, K>(
+    writer: &'f mut PebbWriter<S, T, H, A>,
+    demand: &'f Demand<usize>,
+    cancel: K,
+) -> SomeOf<PebbSegmMut<'f, S, T, H, A>, PebbProducerError<H::Error>>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+    K: TrCancellationToken,
+{
+    loop {
+        if cancel.is_cancelled() {
+            return SomeOf::new_right(PebbProducerError::Cancelled);
+        }
+        let pebb = writer.shared_ref_();
+        let epoch = pebb.epoch_();
+        let cap = pebb.capacity_();
+        match writer.write_decision_(demand, true) {
+            WriteDecision_::Hot {
+                handle_,
+                start_,
+                take_,
+            } => {
+                // SAFETY: 同 `try_write_`。
+                let slice = unsafe {
+                    let ptr = handle_.data_.as_ptr().add(start_).cast::<MaybeUninit<T>>();
+                    slice::from_raw_parts_mut(ptr, take_)
+                };
+                return SomeOf::new_left(PebbSegmMut::new_(slice, handle_, writer));
+            }
+            WriteDecision_::DriveEviction(handle) => {
+                // SAFETY: EVICTING 页已写满且内容不可变；该页由 producer
+                // 的淘汰状态钉住，直到写入成功后才可能进入回收流程。
+                let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
+                let out = {
+                    let pebb = writer.shared_ref_();
+                    pebb.hibernator_()
+                        .write_page_async(handle.page_, data)
+                        .may_cancel_with(cancel.child_token())
+                        .await
+                };
+                match out {
+                    Result::Ok(()) => {
+                        writer.shared_ref_().finish_eviction_(handle);
+                        if cancel.is_cancelled() {
+                            return SomeOf::new_right(PebbProducerError::Cancelled);
+                        }
+                    }
+                    Result::Err(err) => {
+                        if cancel.is_cancelled() {
+                            return SomeOf::new_right(PebbProducerError::Cancelled);
+                        }
+                        return SomeOf::new_right(PebbProducerError::Hibernator(err));
+                    }
+                }
+            }
+            WriteDecision_::Wait => {
+                let pebb = writer.shared_ref_();
+                let cancelled = ParkAsync::new_(pebb.epoch_ref_(), pebb.waits_ref_(), epoch)
+                    .may_cancel_with(cancel.child_token())
+                    .await;
+                if cancelled {
+                    return SomeOf::new_right(PebbProducerError::Cancelled);
+                }
+            }
+            WriteDecision_::Error(err) => {
+                return SomeOf::new_right(err);
+            }
+        }
+    }
+}
+
+// 宏需要显式的生命周期名来生成 future 类型；这里只有一个引用参数，clippy 会建议省略。
+#[allow(clippy::needless_lifetimes)]
+#[gen_may_cancel_future(PebbFlush, pub, new(pub(super)))]
+async fn pebb_flush_async<'f, S, T, H, A, K>(
+    writer: &'f mut PebbWriter<S, T, H, A>,
+    cancel: K,
+) -> Result<(), PebbProducerError<H::Error>>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+    K: TrCancellationToken,
+{
+    loop {
+        if cancel.is_cancelled() {
+            return Result::Err(PebbProducerError::Cancelled);
+        }
+        let Some(handle) = writer.pending_evict_() else {
+            break;
+        };
+        let cap = writer.shared_ref_().capacity_();
+        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
+        let out = {
+            let pebb = writer.shared_ref_();
+            pebb.hibernator_()
+                .write_page_async(handle.page_, data)
+                .may_cancel_with(cancel.child_token())
+                .await
+        };
+        match out {
+            Result::Ok(()) => {
+                writer.shared_ref_().finish_eviction_(handle);
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+            }
+            Result::Err(err) => {
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+                return Result::Err(PebbProducerError::Hibernator(err));
+            }
+        }
+    }
+    let out = {
+        let pebb = writer.shared_ref_();
+        pebb.hibernator_()
+            .flush_async()
+            .may_cancel_with(cancel.child_token())
+            .await
+    };
+    match out {
+        Result::Ok(()) => Result::Ok(()),
+        Result::Err(err) => {
+            if cancel.is_cancelled() {
+                Result::Err(PebbProducerError::Cancelled)
+            } else {
+                Result::Err(PebbProducerError::Hibernator(err))
+            }
+        }
+    }
+}
+
+#[allow(clippy::needless_lifetimes)]
+#[gen_may_cancel_future(PebbClose, pub, new(pub(super)))]
+async fn pebb_close_async<'f, S, T, H, A, K>(
+    writer: &'f mut PebbWriter<S, T, H, A>,
+    cancel: K,
+) -> Result<(), PebbProducerError<H::Error>>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+    K: TrCancellationToken,
+{
+    loop {
+        if cancel.is_cancelled() {
+            return Result::Err(PebbProducerError::Cancelled);
+        }
+        let Some(handle) = writer.pending_evict_() else {
+            break;
+        };
+        let cap = writer.shared_ref_().capacity_();
+        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
+        let out = {
+            let pebb = writer.shared_ref_();
+            pebb.hibernator_()
+                .write_page_async(handle.page_, data)
+                .may_cancel_with(cancel.child_token())
+                .await
+        };
+        match out {
+            Result::Ok(()) => {
+                writer.shared_ref_().finish_eviction_(handle);
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+            }
+            Result::Err(err) => {
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+                return Result::Err(PebbProducerError::Hibernator(err));
+            }
+        }
+    }
+    let out = {
+        let pebb = writer.shared_ref_();
+        pebb.hibernator_()
+            .close_async()
+            .may_cancel_with(cancel.child_token())
+            .await
+    };
+    match out {
+        Result::Ok(()) => {
+            writer.shared_ref_().close_producer_sync_();
+            Result::Ok(())
+        }
+        Result::Err(err) => {
+            if cancel.is_cancelled() {
+                Result::Err(PebbProducerError::Cancelled)
+            } else {
+                Result::Err(PebbProducerError::Hibernator(err))
+            }
+        }
+    }
+}
+
+impl<S, T, H, A> TrBuffTryWrite<T> for PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type SegmMut<'f>
+        = PebbSegmMut<'f, S, T, H, A>
+    where
+        Self: 'f;
+    type Err = PebbProducerError<H::Error>;
+
+    fn try_write<'f>(&'f mut self, demand: &Demand<usize>) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
+        self.try_write_(demand)
+    }
+}
+
+impl<S, T, H, A> TrBuffWrite<T> for PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type WriteAsync<'f>
+        = PebbWriteAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
+
+    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
+        PebbWriteAsync::new(self, demand)
+    }
+}
+
+impl<S, T, H, A> TrBuffTryFlush<T> for PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    fn try_flush(&mut self) -> Result<(), Self::Err> {
+        if self.pending_evict_().is_some() {
+            return Result::Err(PebbProducerError::Stuffed);
+        }
+        self.shared_ref_()
+            .hibernator_()
+            .try_flush()
+            .map_err(PebbProducerError::Hibernator)
+    }
+
+    fn close(&mut self) -> Result<(), Self::Err> {
+        if self.pending_evict_().is_some() {
+            return Result::Err(PebbProducerError::Stuffed);
+        }
+        self.shared_ref_()
+            .hibernator_()
+            .close()
+            .map_err(PebbProducerError::Hibernator)?;
+        self.shared_ref_().close_producer_sync_();
+        Result::Ok(())
+    }
+}
+
+impl<S, T, H, A> TrBuffFlush<T> for PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type FlushAsync<'f>
+        = PebbFlushAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
+
+    fn flush_async(&mut self) -> Self::FlushAsync<'_> {
+        PebbFlushAsync::new(self)
+    }
+
+    type CloseAsync<'f>
+        = PebbCloseAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
+
+    fn close_async(&mut self) -> Self::CloseAsync<'_> {
+        PebbCloseAsync::new(self)
+    }
+}

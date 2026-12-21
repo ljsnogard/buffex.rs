@@ -1,0 +1,343 @@
+//! PEBB 的读写段类型。
+//!
+//! 读段需要同时表达两种数据来源：hot page 的借用切片，以及从 hibernator
+//! 缺页回来、由 reader 持有的页数据。写段总是写当前尾页的未初始化槽位。
+//!
+//! 与 [`Ring`](crate::ring) 的段一样，父段在 drop 时把已消费量提交给
+//! reader/writer；`first_segm_*` / `take_segm_*` 产生的子段只更新父段的
+//! 内部偏移。
+
+use core::{borrow::Borrow, mem::MaybeUninit, pin::Pin};
+
+use alloc::alloc::Allocator;
+
+use abs_buff::{
+    Demand,
+    buffer::{SegmMut, SegmReclaim, SegmRef, TrSegmMut, TrSegmRef, TrSegmView},
+};
+
+use super::{
+    hib_::TrHibernator, page_::PageHandle, reader_::PebbReader, state_::Pebb, writer_::PebbWriter,
+};
+
+fn non_empty_slice<T>(s: &&[T]) -> bool {
+    !s.is_empty()
+}
+
+enum PageSource<'a, T, P>
+where
+    P: AsRef<[T]>,
+{
+    Borrowed(&'a [T]),
+    Owned { page_: P, len_: usize },
+}
+
+impl<'a, T, P> PageSource<'a, T, P>
+where
+    P: AsRef<[T]>,
+{
+    fn as_slice_(&self) -> &[T] {
+        match self {
+            PageSource::Borrowed(s) => s,
+            PageSource::Owned { page_, len_ } => &page_.as_ref()[..*len_],
+        }
+    }
+}
+
+/// PEBB 读段：hot 页切片或 hibernator 缺页返回的页数据。
+///
+/// # Examples
+///
+/// ```
+/// use abs_buff::{Demand, TrBuffTryRead, TrBuffTryWrite};
+/// use abs_buff::buffer::{TrSegmMut, TrSegmView};
+/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+///
+/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
+/// let (mut writer, mut reader) = pebb.split().unwrap();
+/// {
+///     let mut w = writer
+///         .try_write(&Demand::no_more_than(1))
+///         .pick_left()
+///         .unwrap();
+///     let _ = w.move_items_from(&[7u8][..]);
+/// }
+/// let r = reader
+///     .try_read(&Demand::no_more_than(1))
+///     .pick_left()
+///     .unwrap();
+/// assert_eq!(r.least_count(), 1);
+/// ```
+pub struct PebbSegmRef<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    src_: PageSource<'a, T, H::Page>,
+    offset_: usize,
+    reader_: &'a mut PebbReader<S, T, H, A>,
+    _marker_: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, S, T, H, A> PebbSegmRef<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    pub(crate) fn new_hot_(slice: &'a [T], reader: &'a mut PebbReader<S, T, H, A>) -> Self {
+        PebbSegmRef {
+            src_: PageSource::Borrowed(slice),
+            offset_: 0,
+            reader_: reader,
+            _marker_: core::marker::PhantomData,
+        }
+    }
+
+    pub(crate) fn new_cold_(
+        page: H::Page,
+        len: usize,
+        reader: &'a mut PebbReader<S, T, H, A>,
+    ) -> Self {
+        PebbSegmRef {
+            src_: PageSource::Owned {
+                page_: page,
+                len_: len,
+            },
+            offset_: 0,
+            reader_: reader,
+            _marker_: core::marker::PhantomData,
+        }
+    }
+
+    fn least_count_(&self) -> usize {
+        self.src_.as_slice_().len() - self.offset_
+    }
+}
+
+impl<'a, S, T, H, A> Drop for PebbSegmRef<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    fn drop(&mut self) {
+        self.reader_.commit_read_(self.offset_);
+    }
+}
+
+impl<'a, S, T, H, A> TrSegmView for PebbSegmRef<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type SlicesIter<'f>
+        = core::iter::Filter<core::array::IntoIter<&'f [T], 1>, fn(&&'f [T]) -> bool>
+    where
+        Self: 'f,
+        T: 'f;
+    type Item = T;
+
+    fn is_empty(&self) -> bool {
+        self.least_count_() == 0
+    }
+
+    fn least_count(&self) -> usize {
+        self.least_count_()
+    }
+
+    fn iter_slices(&self) -> Self::SlicesIter<'_> {
+        let slice = &self.src_.as_slice_()[self.offset_..];
+        [slice].into_iter().filter(non_empty_slice)
+    }
+}
+
+impl<'a, S, T, H, A> TrSegmRef<'a, T> for PebbSegmRef<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type Reclaim<'f>
+        = SegmReclaim<'f>
+    where
+        Self: 'f;
+    type TakeSegmRef<'f>
+        = Option<SegmRef<'f, T, SegmReclaim<'f>>>
+    where
+        Self: 'f,
+        T: 'f;
+
+    fn first_segm_ref<'f>(&'f mut self) -> Option<SegmRef<'f, T, Self::Reclaim<'f>>> {
+        if self.least_count_() == 0 {
+            return Option::None;
+        }
+        let slice = &self.src_.as_slice_()[self.offset_..];
+        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+        Option::Some(SegmRef::new(slice, reclaim))
+    }
+
+    fn take_segm_ref<'f>(&'f mut self, demand: &Demand<usize>) -> Self::TakeSegmRef<'f> {
+        let c = self.least_count_();
+        if c == 0 {
+            return Option::None;
+        }
+        let available = Demand::no_more_than(c);
+        let agreement = demand.compromise(&available)?;
+        let max_len = agreement.max()?;
+        let slice = &self.src_.as_slice_()[self.offset_..];
+        let take = core::cmp::min(max_len, c);
+        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+        Option::Some(SegmRef::new(&slice[..take], reclaim))
+    }
+}
+
+/// PEBB 写段：当前尾页的一段未初始化槽位。
+///
+/// # Examples
+///
+/// ```
+/// use abs_buff::{Demand, TrBuffTryWrite};
+/// use abs_buff::buffer::TrSegmMut;
+/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+///
+/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
+/// let (mut writer, _reader) = pebb.split().unwrap();
+/// let mut w = writer
+///     .try_write(&Demand::no_more_than(2))
+///     .pick_left()
+///     .unwrap();
+/// let _ = w.move_items_from(&[1u8, 2u8][..]);
+/// ```
+pub struct PebbSegmMut<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    src_: &'a mut [MaybeUninit<T>],
+    offset_: usize,
+    page_: PageHandle<T>,
+    writer_: &'a mut PebbWriter<S, T, H, A>,
+    _marker_: core::marker::PhantomData<&'a ()>,
+}
+
+impl<'a, S, T, H, A> PebbSegmMut<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    pub(crate) fn new_(
+        src: &'a mut [MaybeUninit<T>],
+        page: PageHandle<T>,
+        writer: &'a mut PebbWriter<S, T, H, A>,
+    ) -> Self {
+        PebbSegmMut {
+            src_: src,
+            offset_: 0,
+            page_: page,
+            writer_: writer,
+            _marker_: core::marker::PhantomData,
+        }
+    }
+
+    fn least_count_(&self) -> usize {
+        self.src_.len() - self.offset_
+    }
+}
+
+impl<'a, S, T, H, A> Drop for PebbSegmMut<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    fn drop(&mut self) {
+        self.writer_.commit_write_(self.page_, self.offset_);
+    }
+}
+
+impl<'a, S, T, H, A> TrSegmView for PebbSegmMut<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type SlicesIter<'f>
+        = core::iter::Filter<
+        core::array::IntoIter<&'f [MaybeUninit<T>], 1>,
+        fn(&&'f [MaybeUninit<T>]) -> bool,
+    >
+    where
+        Self: 'f,
+        T: 'f;
+    type Item = MaybeUninit<T>;
+
+    fn is_empty(&self) -> bool {
+        self.least_count_() == 0
+    }
+
+    fn least_count(&self) -> usize {
+        self.least_count_()
+    }
+
+    fn iter_slices(&self) -> Self::SlicesIter<'_> {
+        let slice = &self.src_[self.offset_..];
+        [slice].into_iter().filter(non_empty_slice)
+    }
+}
+
+impl<'a, S, T, H, A> TrSegmMut<'a, T> for PebbSegmMut<'a, S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Clone + Default,
+{
+    type Reclaim<'f>
+        = SegmReclaim<'f>
+    where
+        Self: 'f;
+    type TakeSegmMut<'f>
+        = Option<SegmMut<'f, T, SegmReclaim<'f>>>
+    where
+        Self: 'f,
+        T: 'f;
+
+    fn first_segm_mut<'f>(&'f mut self) -> Option<SegmMut<'f, T, Self::Reclaim<'f>>> {
+        if self.least_count_() == 0 {
+            return Option::None;
+        }
+        let slice = &mut self.src_[self.offset_..];
+        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+        Option::Some(SegmMut::new(slice, reclaim))
+    }
+
+    fn take_segm_mut<'f>(&'f mut self, demand: &Demand<usize>) -> Self::TakeSegmMut<'f> {
+        let c = self.least_count_();
+        if c == 0 {
+            return Option::None;
+        }
+        let available = Demand::no_more_than(c);
+        let agreement = demand.compromise(&available)?;
+        let max_len = agreement.max()?;
+        let slice = &mut self.src_[self.offset_..];
+        let take = core::cmp::min(max_len, c);
+        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+        Option::Some(SegmMut::new(&mut slice[..take], reclaim))
+    }
+}

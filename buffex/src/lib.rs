@@ -19,6 +19,7 @@ extern crate alloc;
 
 // pub mod channels;
 // pub mod circular_buff;
+pub mod pebb;
 pub mod ring;
 
 #[cfg(test)]

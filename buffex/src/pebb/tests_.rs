@@ -1,0 +1,429 @@
+//! PEBB 单元测试。
+//!
+//! 本文件里的异步用例使用 crate 的 [`dual_runtime_test_`] 宏，在 tokio 与
+//! compio 两个真实运行时下各跑一遍。
+
+use core::{
+    future::{Future, IntoFuture},
+    mem::MaybeUninit,
+    pin::pin,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering},
+    task::{Context, Poll, Waker},
+};
+
+use alloc::{alloc::Global, sync::Arc, vec, vec::Vec};
+
+use abs_buff::{
+    Demand, TrBuffFlush, TrBuffRead, TrBuffTryWrite, TrBuffWrite,
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+};
+
+use super::{
+    Blackhole, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbProducerError, PebbReader,
+    PebbWriter,
+    page_::{AttachError, PageHandle, PageHeader, READER_MASK, STATE_EVICTING, STATE_SEALED},
+};
+use crate::test_support_::dual_runtime_test_;
+
+type TestPebb = Pebb<u8, Blackhole, Global>;
+type TestWriter<'a> = PebbWriter<&'a TestPebb, u8, Blackhole, Global>;
+type TestReader<'a> = PebbReader<&'a TestPebb, u8, Blackhole, Global>;
+
+fn new_test_pebb_(max_pages: usize, high_water: Option<usize>) -> TestPebb {
+    let mut cfg = PebbConfig::new(
+        PageSize::try_new(1024usize).expect("1KiB is a valid page size"),
+        max_pages,
+    )
+    .expect("valid max_pages");
+    if let Some(high) = high_water {
+        cfg = cfg.with_high_water(high).expect("valid high water mark");
+    }
+    Pebb::<u8>::new(cfg, Blackhole::new()).expect("valid PEBB config")
+}
+
+async fn write_all_(writer: &mut TestWriter<'_>, data: &[u8]) {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let demand = Demand::no_more_than(data.len() - offset);
+        let some = writer.write_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("write_async should find a writable segment");
+        let moved = segm.move_items_from(&data[offset..]);
+        assert!(moved > 0, "a writable segment must make progress");
+        offset += moved;
+        drop(segm);
+    }
+}
+
+async fn read_segment_(reader: &mut TestReader<'_>, demand: &Demand<usize>) -> Vec<u8> {
+    let some = reader.read_async(demand).await;
+    let mut segm = some
+        .pick_left()
+        .expect("read_async should find a readable segment");
+    let take = segm.least_count();
+    let mut staging = Vec::with_capacity(take);
+    staging.resize_with(take, MaybeUninit::<u8>::uninit);
+    let moved = segm.move_items_to(&mut staging[..]);
+    assert_eq!(moved, take, "segment should release all reported items");
+    drop(segm);
+    staging
+        .into_iter()
+        .map(|m| {
+            // SAFETY: `move_items_to` 已把前 `take` 个槽位初始化为 `u8`。
+            unsafe { m.assume_init() }
+        })
+        .collect()
+}
+
+async fn read_exact_(reader: &mut TestReader<'_>, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let demand = Demand::no_more_than(len - out.len());
+        let part = read_segment_(reader, &demand).await;
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
+/// 验证 hot 路径的写入、读取以及 `try_clone` 广播语义。
+/// - 手段：从最旧 hot page 创建原始 reader，写入一段数据后用 `try_clone`
+///   派生第二个 reader，再分别读取同一份数据。
+/// - 判断：两个 reader 读到的内容一致，证明每个 reader 有独立游标、共享同一份
+///   页数据。
+///
+/// Validate the hot write/read path and try_clone broadcast semantics.
+/// - Means: create the initial reader at the oldest hot page, write a payload,
+///   derive a second reader with try_clone, and read the same payload from both.
+/// - Criteria: both readers observe identical bytes, proving independent
+///   cursors over the same page data.
+async fn hot_write_read_and_clone_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let mut clone = reader.try_clone().expect("clone reader");
+
+    let data: Vec<u8> = (0..200u32).map(|x| x as u8).collect();
+    write_all_(&mut writer, &data).await;
+
+    let got1 = read_exact_(&mut reader, data.len()).await;
+    let got2 = read_exact_(&mut clone, data.len()).await;
+    assert_eq!(got1, data);
+    assert_eq!(got2, data);
+}
+
+dual_runtime_test_!(hot_write_read_and_clone_);
+
+/// 验证页尾允许短读：当前页只剩 1 个可读单元而请求 `exactly(2)` 时，
+/// 返回长度为 1 的段，下一次读取接到下一页。
+/// - 手段：写入 `capacity + 1` 个字节形成两页；先消费第一页的前
+///   `capacity - 1` 个单元，再以 `Demand::exactly(2)` 读取。
+/// - 判断：该段长度为 1；随后读取到的下一个字节是第 `capacity` 个元素。
+///
+/// Validate that a page tail may produce a short read: when only one readable
+/// item remains and Demand::exactly(2) is requested, the returned segment has
+/// length one and the next read continues on the following page.
+/// - Means: write capacity + 1 bytes to form two pages, consume capacity - 1
+///   items from page zero, then issue Demand::exactly(2).
+/// - Criteria: the segment length is one; the next byte read is the item at
+///   index capacity.
+async fn short_read_at_page_tail_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.capacity_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = (0..=capacity).map(|x| x as u8).collect();
+    write_all_(&mut writer, &data).await;
+
+    let prefix = read_exact_(&mut reader, capacity - 1).await;
+    assert_eq!(prefix, data[..capacity - 1]);
+
+    let short = read_segment_(&mut reader, &Demand::exactly(2)).await;
+    assert_eq!(short.len(), 1, "page tail should allow a short read");
+    assert_eq!(short[0], data[capacity - 1]);
+
+    let next = read_exact_(&mut reader, 1).await;
+    assert_eq!(next[0], data[capacity]);
+}
+
+dual_runtime_test_!(short_read_at_page_tail_);
+
+/// 验证页尾允许短写：当前页只剩 1 个槽位而请求 `exactly(2)` 时，写段长度
+/// 为 1，且写入提交后数据正确。
+/// - 手段：写入 `capacity - 1` 个字节后调用 `try_write(exactly(2))`。
+/// - 判断：段的最多可写单元数为 1；写入并提交后可由 reader 读回。
+///
+/// Validate that a page tail may produce a short write: when one slot remains
+/// and Demand::exactly(2) is requested, the segment length is one and the
+/// committed data is correct.
+/// - Means: write capacity - 1 bytes, then call try_write(exactly(2)).
+/// - Criteria: the segment reports one writable item; after commit the reader
+///   observes the complete payload.
+async fn short_write_at_page_tail_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.capacity_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = (0..capacity).map(|x| x as u8).collect();
+    write_all_(&mut writer, &data[..capacity - 1]).await;
+
+    let some = writer.try_write(&Demand::exactly(2));
+    let mut segm = some
+        .pick_left()
+        .expect("there is one free slot in the current page");
+    assert_eq!(segm.least_count(), 1);
+    let moved = segm.move_items_from(&data[capacity - 1..]);
+    assert_eq!(moved, 1);
+    drop(segm);
+
+    let got = read_exact_(&mut reader, capacity).await;
+    assert_eq!(got, data);
+}
+
+dual_runtime_test_!(short_write_at_page_tail_);
+
+/// 验证满页淘汰到黑洞后，慢 reader 得到一次 `Lost`，并把游标推进到仍可
+/// 读的页首。
+/// - 手段：以默认水位（2 页）写满两页再多写 1 字节，迫使第 0 页被黑洞吞掉；
+///   然后用从第 0 页开始的 reader 读取。
+/// - 判断：首次读取返回 `Lost { next_page: 1 }`；随后能读出第 1 页及之后的
+///   有效数据，且与原始输入的后缀一致。
+///
+/// Validate that after a full page is evicted to the blackhole, a slow reader
+/// receives one Lost and its cursor advances to the next readable page start.
+/// - Means: fill two pages plus one byte with the default two-page high water
+///   mark, forcing page zero into the blackhole, then read from the reader that
+///   started at page zero.
+/// - Criteria: the first read returns Lost { next_page: 1 }; subsequent reads
+///   return the payload suffix starting at page one.
+async fn lost_after_eviction_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.capacity_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = (0..(2 * capacity + 1)).map(|x| (x % 251) as u8).collect();
+    write_all_(&mut writer, &data).await;
+
+    let first_demand = Demand::no_more_than(1);
+    let first = reader.read_async(&first_demand).await;
+    match first.pick_right() {
+        Some(PebbConsumerError::Lost { next_page }) => {
+            assert_eq!(next_page, 1);
+        }
+        _ => panic!("evicted page should produce Lost"),
+    }
+
+    let got = read_exact_(&mut reader, capacity + 1).await;
+    assert_eq!(got, data[capacity..]);
+}
+
+dual_runtime_test_!(lost_after_eviction_);
+
+/// 验证 close 后 reader 先读完剩余数据，再得到 `Closing`；`flush_async`
+/// 对黑洞立即成功。
+/// - 手段：写入 17 字节，`flush_async` 后 `close_async`，读取全部数据，再读一次。
+/// - 判断：数据一致；后续读取返回 `PebbConsumerError::Closing`。
+///
+/// Validate that after close a reader first drains remaining data and then
+/// observes Closing; flush_async succeeds immediately with the blackhole.
+/// - Means: write 17 bytes, call flush_async and close_async, read all bytes,
+///   then issue one more read.
+/// - Criteria: the read data matches; the extra read returns
+///   PebbConsumerError::Closing.
+async fn flush_and_close_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = (0..17u8).collect();
+    write_all_(&mut writer, &data).await;
+
+    writer
+        .flush_async()
+        .await
+        .expect("blackhole flush succeeds");
+    writer
+        .close_async()
+        .await
+        .expect("blackhole close succeeds");
+
+    let got = read_exact_(&mut reader, data.len()).await;
+    assert_eq!(got, data);
+    let tail_demand = Demand::no_more_than(1);
+    let tail = reader.read_async(&tail_demand).await;
+    assert!(matches!(
+        tail.pick_right(),
+        Some(PebbConsumerError::Closing)
+    ));
+}
+
+dual_runtime_test_!(flush_and_close_);
+
+/// 验证同步 `try_write` 在需要异步淘汰时只返回 `Stuffed`，不会自行启动
+/// 淘汰；异步 `write_async` 则能推进淘汰并完成写入。
+/// - 手段：水位设为 1，写满第 0 页后让 reader 登记在第 0 页；继续写入触发
+///   满页淘汰。
+/// - 判断：相关同步尝试返回 `Stuffed`；异步写入最终成功，reader 可读到数据。
+///
+/// Validate that synchronous try_write reports Stuffed when asynchronous
+/// eviction is required and does not start eviction itself; write_async can
+/// drive eviction and complete the write.
+/// - Means: set high water to one, register a reader on page zero, fill that
+///   page, and continue writing to trigger full-page eviction.
+/// - Criteria: the synchronous attempt returns Stuffed; the asynchronous write
+///   eventually succeeds and its data is observable.
+async fn try_write_reports_stuffed_when_eviction_needed_() {
+    let mut pebb = new_test_pebb_(2, Some(1));
+    let capacity = pebb.capacity_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+
+    // 让 reader 先登记在第 0 页，避免它被立刻回收。
+    write_all_(&mut writer, &[0u8; 1][..]).await;
+    let _ = read_exact_(&mut reader, 1).await;
+
+    // 填满第 0 页；此时状态仍是 WRITING。
+    let rest = vec![1u8; capacity - 1];
+    write_all_(&mut writer, &rest).await;
+
+    // 再写 1 字节需要开新页；水位为 1，必须先淘汰第 0 页。
+    let some = writer.try_write(&Demand::no_more_than(1));
+    match some.pick_right() {
+        Some(PebbProducerError::Stuffed) => {}
+        _ => panic!("sync write should report Stuffed before eviction"),
+    }
+
+    // 异步路径会启动并等待黑洞淘汰，随后分配第 1 页。
+    write_all_(&mut writer, &[2u8; 1][..]).await;
+}
+
+dual_runtime_test_!(try_write_reports_stuffed_when_eviction_needed_);
+
+/// 验证生产者在所有页帧都被慢 reader 钉住时会挂起，并在 reader 释放页帧后被唤醒。
+/// - 手段：让 r0 钉住已淘汰的第 0 页、r1 钉住已淘汰的第 1 页；手动 poll 一次
+///   写 future 确认它处于 `Pending`，随后 drop r0 释放页帧，再让同一 future 完成。
+/// - 判断：首次 poll 为 `Pending`；释放页帧后 future 完成并返回长度为 1 的写段。
+///
+/// Validate that the producer parks while every page frame is pinned by slow
+/// readers and is woken after a reader releases a frame.
+/// - Means: r0 pins evicted page zero and r1 pins evicted page one; poll the
+///   write future once to observe Pending, drop r0 to release a frame, then
+///   await the same future to completion.
+/// - Criteria: the first poll is Pending; after the frame is released the
+///   future completes with a one-slot write segment.
+async fn backpressure_wakes_after_reader_release_() {
+    let mut pebb = new_test_pebb_(2, Some(1));
+    let capacity = pebb.capacity_();
+    let (mut writer, mut r0) = pebb.split().expect("first reader");
+    let mut r1 = r0.try_clone().expect("second reader");
+
+    // 两页都准备就绪前的准备：先写满第 0 页，让两个 reader 都登记到第 0 页。
+    let page0: Vec<u8> = (0..capacity).map(|x| x as u8).collect();
+    write_all_(&mut writer, &page0).await;
+    let _ = read_exact_(&mut r0, 1).await;
+    let _ = read_exact_(&mut r1, capacity).await;
+
+    // 第 capacity+1 个字节要求开第 1 页，触发第 0 页淘汰；r0/r1 都还登记在
+    // 第 0 页上，因此第 0 页帧被钉住。
+    write_all_(&mut writer, &[7u8; 1][..]).await;
+    // r1 的游标现在推进到第 1 页并读走 1 个字节，从而登记到第 1 页。
+    let _ = read_exact_(&mut r1, 1).await;
+
+    // 填满第 1 页。
+    let filler = vec![9u8; capacity - 1];
+    write_all_(&mut writer, &filler).await;
+
+    // 再写 1 字节需要第 2 页：第 1 页被淘汰（r1 钉住），全部帧都被钉住。
+    let demand = Demand::no_more_than(1);
+    let mut write_fut = pin!(writer.write_async(&demand).into_future());
+    let mut cx = Context::from_waker(Waker::noop());
+    let first = write_fut.as_mut().poll(&mut cx);
+    assert!(matches!(first, Poll::Pending), "producer should park");
+
+    // 释放第 0 页的页帧：r0 的缺页登记计数归零后触发回收与唤醒。
+    drop(r0);
+
+    let some = write_fut.await;
+    let segm = some
+        .pick_left()
+        .expect("writer should resume after a frame is released");
+    assert_eq!(segm.least_count(), 1);
+    drop(segm);
+    drop(r1);
+}
+
+dual_runtime_test_!(backpressure_wakes_after_reader_release_);
+
+/// 验证 PEBB 核心以及基于 `Arc` 共享句柄的读写端满足 `Send + Sync`。
+/// - 手段：在编译期用泛型断言函数检查 `Pebb`、`PebbReader<Arc<..>>` 和
+///   `PebbWriter<Arc<..>>`。
+/// - 判断：函数能通过编译，说明跨线程任务使用所需的自动 trait 成立。
+///
+/// Validate that the PEBB core and the reader/writer handles based on an Arc
+/// shared handle are Send + Sync.
+/// - Means: statically assert the bounds for Pebb, PebbReader<Arc<..>>, and
+///   PebbWriter<Arc<..>> through a generic helper.
+/// - Criteria: the assertions compile, confirming the auto traits required by
+///   cross-thread tasks.
+#[test]
+fn pebb_and_handles_are_send_sync_() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TestPebb>();
+    assert_send_sync::<PebbReader<Arc<TestPebb>, u8, Blackhole, Global>>();
+    assert_send_sync::<PebbWriter<Arc<TestPebb>, u8, Blackhole, Global>>();
+}
+
+/// 验证配置错误：页大小非法、页数太少、零大小元素都被拒绝。
+/// - 手段：分别构造非法 `PageSize`、非法 `PebbConfig`，并用 `()` 作为元素类型。
+/// - 判断：对应调用返回 `Err`，且错误变体匹配。
+///
+/// Validate configuration errors: invalid page size, too few pages, and a
+/// zero-sized item type are rejected.
+/// - Means: construct an invalid PageSize and PebbConfig separately, and try
+///   using () as the item type.
+/// - Criteria: each call returns Err with the expected variant.
+#[test]
+fn config_errors_() {
+    assert!(matches!(
+        PageSize::try_new(1000usize),
+        Err(super::PebbConfigError::InvalidPageSize { .. })
+    ));
+    let size = PageSize::try_new(1024usize).expect("valid page size");
+    assert!(matches!(
+        PebbConfig::new(size, 1),
+        Err(super::PebbConfigError::MaxPagesTooSmall { .. })
+    ));
+    let cfg = PebbConfig::new(size, 2).expect("valid config");
+    assert!(matches!(
+        Pebb::<()>::new(cfg, Blackhole::new()),
+        Err(super::PebbConfigError::ZeroSizedItem)
+    ));
+}
+
+/// 验证页头状态字在 reader 计数满或页处于 `EVICTING` 时拒绝登记。
+/// - 手段：在栈上构造页头，把 gate 分别设为“已满”和 `EVICTING`，直接调用
+///   `PageHandle::try_attach_reader_`。
+/// - 判断：两种情况分别返回 `Full` 与 `NotHot`。
+///
+/// Validate that the page-header gate rejects reader registration when the
+/// reader count is full or the page is EVICTING.
+/// - Means: build a page header on the stack, set its gate to saturated and
+///   EVICTING respectively, and call PageHandle::try_attach_reader_ directly.
+/// - Criteria: the two cases return Full and NotHot respectively.
+#[test]
+fn page_gate_rejects_full_and_evicting_() {
+    let header = PageHeader {
+        gate_: AtomicU32::new(STATE_SEALED | READER_MASK),
+        written_: AtomicU32::new(0),
+    };
+    let dummy = 0u8;
+    let handle = PageHandle::<u8> {
+        page_: 0,
+        frame_: 0,
+        header_: NonNull::from(&header),
+        data_: NonNull::from(&dummy),
+    };
+    assert!(matches!(
+        handle.try_attach_reader_(),
+        Err(AttachError::Full)
+    ));
+    header.gate_.store(STATE_EVICTING, Ordering::Release);
+    assert!(matches!(
+        handle.try_attach_reader_(),
+        Err(AttachError::NotHot)
+    ));
+}

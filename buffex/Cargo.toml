@@ -27,3 +27,7 @@ futures-lite = { version = "2" }
 compio = { version = "0.19.*", features = ["fs", "macros", "time"] }
 futures-executor = "0.3"
 futures-util = "0.3"
+
+[[bench]]
+name = "pebb_broadcast"
+harness = false

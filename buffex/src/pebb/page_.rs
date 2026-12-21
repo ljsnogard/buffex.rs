@@ -1,10 +1,12 @@
-//! 页布局与页头状态字。
+//! 页布局、页头状态字与 page 间侵入式链表节点。
 //!
 //! 每页是一块按固定大小分配的连续内存：页首放 [`PageHeader`]，其后是按
-//! `align_of::<T>()` 对齐的数据区。页头只放两个原子字：
+//! `align_of::<T>()` 对齐的数据区。页头包含：
 //!
 //! * `gate_`：低 30 位是活跃 reader 计数，高 2 位是页生命周期状态；
-//! * `written_`：已写入的单元数。
+//! * `written_`：已写入的单元数；
+//! * `page_`：逻辑页号；空闲页帧使用 [`FREE_PAGE_`] 作为哨兵；
+//! * `all_next_`：所有已分配页帧的侵入式单链表链接（只在核心短锁内访问）。
 //!
 //! 页生命周期状态（`gate_` 高 2 位）：
 //!
@@ -16,9 +18,8 @@
 //! 的 reader 仍可读，但不再接受新的 reader 登记，也不再算作“最旧 hot page”。
 
 use core::{
-    marker::PhantomData,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
 
 /// 逻辑页号：自 PEBB 创建起按 0、1、2…… 单调递增。
@@ -31,6 +32,11 @@ use core::{
 /// assert_eq!(page, 7);
 /// ```
 pub type PageNo = u64;
+
+/// 空闲页帧在 `PageHeader::page_` 中的哨兵。
+///
+/// 实际页号从 0 开始递增，不可能达到 `u64::MAX`。
+pub(crate) const FREE_PAGE_: PageNo = PageNo::MAX;
 
 /// reader 计数占用的低位数。
 pub(crate) const READER_BITS: u32 = 30;
@@ -52,54 +58,60 @@ pub(crate) const STATE_EVICTED: u32 = 3u32 << READER_BITS;
 pub(crate) struct PageHeader {
     pub(crate) gate_: AtomicU32,
     pub(crate) written_: AtomicU32,
+    pub(crate) page_: AtomicU64,
+    pub(crate) all_next_: AtomicPtr<PageHeader>,
 }
 
-/// 新页的页头初始化：状态为 `WRITING`，reader 数与 written 均为 0。
-pub(crate) fn init_page_header_(base: NonNull<u8>) {
-    // SAFETY: 调用方保证 `base` 指向刚分配、足够容纳 `PageHeader` 且对齐的页内存，
-    // 且当前没有任何读者/写者访问该页。
+/// 当前状态字是否属于 hot page（`WRITING` / `SEALED`）。
+pub(crate) fn is_hot_state_(gate: u32) -> bool {
+    matches!(gate & STATE_MASK, STATE_WRITING | STATE_SEALED)
+}
+
+/// 初始化刚分配的新页帧页头。
+///
+/// `next` 是当前全部页帧链表的表头；新页插入到表头位置。
+pub(crate) fn init_new_page_header_(
+    header: NonNull<PageHeader>,
+    page: PageNo,
+    next: Option<NonNull<PageHeader>>,
+) {
+    // SAFETY: 调用方保证 `header` 指向刚分配、对齐且足够容纳页头的页内存，
+    // 且当前没有读者/写者访问该页。
     unsafe {
         core::ptr::write(
-            base.as_ptr().cast::<PageHeader>(),
+            header.as_ptr(),
             PageHeader {
                 gate_: AtomicU32::new(STATE_WRITING),
                 written_: AtomicU32::new(0),
+                page_: AtomicU64::new(page),
+                all_next_: AtomicPtr::new(next.map_or(core::ptr::null_mut(), |n| n.as_ptr())),
             },
         );
     }
 }
 
-/// 页帧：一块已分配但类型上只记录基址的内存。
+/// 复用空闲页帧：重置页状态 / written / page，但保留 `all_next_` 链表链接。
 ///
-/// 页头的 `written_` 决定有多少个 `T` 已初始化，因此 `Pebb` 释放时按该计数
-/// drop，而不是把整块数据区当成已初始化内存。
-pub(crate) struct Frame<T> {
-    pub(crate) base_: NonNull<u8>,
-    pub(crate) _marker_: PhantomData<T>,
-}
-
-impl<T> Frame<T> {
-    pub(crate) const fn new_(base: NonNull<u8>) -> Self {
-        Frame {
-            base_: base,
-            _marker_: PhantomData,
-        }
+/// 复用时该帧仍在“全部页帧”链表中，不能把链接覆盖掉。
+pub(crate) fn reset_page_header_(header: NonNull<PageHeader>, page: PageNo) {
+    // SAFETY: 调用方在核心短锁内拥有该空闲帧；没有 reader/写者访问它。
+    unsafe {
+        let h = header.as_ref();
+        h.gate_.store(STATE_WRITING, Ordering::Relaxed);
+        h.written_.store(0, Ordering::Relaxed);
+        h.page_.store(page, Ordering::Relaxed);
     }
 }
 
-/// 一个可跨线程传递的页句柄：由一页的帧号、页号和页内指针组成。
+/// 一个可跨线程传递的页句柄：页号 + 页头/数据区指针。
 ///
-/// 帧本身只在 `Pebb` 内部持有；句柄只用于已登记/已拥有的页，其生命周期由
+/// 帧本身只由 `Pebb` 内部持有；句柄只用于已登记/已拥有的页，其生命周期由
 /// reader 计数或 producer 的独占所有权保护。
 pub(crate) struct PageHandle<T> {
     pub(crate) page_: PageNo,
-    pub(crate) frame_: usize,
     pub(crate) header_: NonNull<PageHeader>,
     pub(crate) data_: NonNull<T>,
 }
-
-// PageHandle 只含裸指针和整数；裸指针指向的 `T` 是否可跨线程由 Pebb 的
-// Send/Sync 约束保证。这里不直接实现 Send/Sync，交给 state_ 中按 T 约束。
 
 impl<T> Clone for PageHandle<T> {
     fn clone(&self) -> Self {
@@ -130,11 +142,6 @@ impl<T> PageHandle<T> {
 
     pub(crate) fn written_(&self) -> usize {
         self.header_().written_.load(Ordering::Acquire) as usize
-    }
-
-    /// 是否是可接受新 reader 的 hot page。
-    pub(crate) fn is_hot_(&self) -> bool {
-        matches!(self.state_(), STATE_WRITING | STATE_SEALED)
     }
 
     /// 原子登记一个 reader；只允许 hot page，且 reader 数不能溢出。

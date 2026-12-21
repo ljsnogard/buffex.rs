@@ -3,6 +3,8 @@
 //! - 单生产者、多消费者：读者通过 `try_clone` 从已有 reader 派生；
 //! - 固定大小页、页头记录 reader 计数 / 写入计数与页状态；
 //! - 达到水位后按页序淘汰满页，慢 reader 缺页时转向 hibernator；
+//! - 页帧通过页头内的指针组成侵入式链表，内部不使用 `Vec`；
+//! - 只向 `A: Allocator` 申请整页内存，不要求 `A: Clone` / `A: Default`；
 //! - 首版只提供同构 hibernator trait 与黑洞实现。
 
 mod config_;

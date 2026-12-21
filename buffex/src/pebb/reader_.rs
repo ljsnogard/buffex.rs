@@ -23,13 +23,12 @@ use super::{
     state_::{PageClass, Pebb},
 };
 
-/// Reader 的本地状态：它只保存自己的页号、页内偏移、当前登记到的页句柄和
-/// 在核心 reader 注册表里的槽位。
+/// Reader 的本地状态：页号、页内偏移，以及当前登记到的页句柄（若页仍在
+/// 页帧中）。reader 自己管理每页读取进度，核心不再维护 reader 槽位数组。
 struct ReaderState_<T> {
     page_: PageNo,
     offset_: usize,
     page_ref_: Option<PageHandle<T>>,
-    slot_: usize,
 }
 
 type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
@@ -56,7 +55,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     shared_: S,
     state_: ReaderState_<T>,
@@ -68,20 +67,19 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     pub(crate) fn new_(shared: S) -> Result<Self, PebbConsumerError<H::Error>> {
         let pebb = shared.borrow();
-        let (page, page_ref, slot) = pebb.with_core_(|s| {
+        let (page, page_ref) = pebb.with_core_(|s| {
             let mut handle = s.oldest_hot_handle_();
             loop {
                 match handle {
                     Option::Some(h) => match h.try_attach_reader_() {
                         Result::Ok(()) => {
                             let page = h.page_;
-                            let slot = s.alloc_reader_slot_(page);
                             s.recompute_retain_floor_();
-                            return Result::Ok((page, Option::Some(h), slot));
+                            return Result::Ok((page, Option::Some(h)));
                         }
                         Result::Err(AttachError::Full) => {
                             return Result::Err(PebbConsumerError::TooManyReaders {
@@ -93,22 +91,20 @@ where
                         }
                     },
                     Option::None => {
-                        let page = s.next_page_;
-                        let slot = s.alloc_reader_slot_(page);
-                        s.recompute_retain_floor_();
-                        return Result::Ok((page, Option::None, slot));
+                        return Result::Ok((s.next_page_, Option::None));
                     }
                 }
             }
         })?;
-        pebb.publish_retain_();
+        if page_ref.is_some() {
+            pebb.publish_retain_();
+        }
         Ok(PebbReader {
             shared_: shared,
             state_: ReaderState_ {
                 page_: page,
                 offset_: 0,
                 page_ref_: page_ref,
-                slot_: slot,
             },
             _marker_: PhantomData,
         })
@@ -138,7 +134,7 @@ where
         S: Clone,
     {
         let pebb = self.shared_.borrow();
-        let (page, offset, page_ref, slot) = pebb.with_core_(|s| {
+        let (page, offset, page_ref) = pebb.with_core_(|s| {
             let page_ref = match s.classify_page_(self.state_.page_) {
                 PageClass::Hot(h) => match h.try_attach_reader_() {
                     Result::Ok(()) => Option::Some(h),
@@ -149,18 +145,20 @@ where
                 },
                 PageClass::Evicting | PageClass::Cold | PageClass::Future => Option::None,
             };
-            let slot = s.alloc_reader_slot_(self.state_.page_);
-            s.recompute_retain_floor_();
-            Result::Ok((self.state_.page_, self.state_.offset_, page_ref, slot))
+            if page_ref.is_some() {
+                s.recompute_retain_floor_();
+            }
+            Result::Ok((self.state_.page_, self.state_.offset_, page_ref))
         })?;
-        pebb.publish_retain_();
+        if page_ref.is_some() {
+            pebb.publish_retain_();
+        }
         Ok(PebbReader {
             shared_: self.shared_.clone(),
             state_: ReaderState_ {
                 page_: page,
                 offset_: offset,
                 page_ref_: page_ref,
-                slot_: slot,
             },
             _marker_: PhantomData,
         })
@@ -175,15 +173,10 @@ where
         self.state_.offset_ += amount;
     }
 
-    fn advance_page_to_(&mut self, next_page: PageNo) {
-        // 释放对旧页的登记由调用方负责；这里只把本地游标和注册表同步到
-        // 新页页首。
-        let slot = self.state_.slot_;
+    fn skip_to_page_(&mut self, next_page: PageNo) {
+        self.release_page_ref_();
         self.state_.page_ = next_page;
         self.state_.offset_ = 0;
-        let pebb = self.shared_.borrow();
-        pebb.with_core_(|s| s.set_reader_page_(slot, next_page));
-        pebb.publish_retain_();
     }
 
     fn release_page_ref_(&mut self) {
@@ -191,6 +184,8 @@ where
             let new_gate = handle.detach_reader_();
             if (new_gate & STATE_MASK) == STATE_EVICTED && (new_gate & READER_MASK) == 0 {
                 self.shared_ref_().recycle_frame_(handle);
+            } else {
+                self.shared_ref_().refresh_retain_();
             }
         }
     }
@@ -232,15 +227,10 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     fn drop(&mut self) {
         self.release_page_ref_();
-        let slot = self.state_.slot_;
-        let pebb = self.shared_.borrow();
-        pebb.with_core_(|s| s.free_reader_slot_(slot));
-        pebb.with_core_(|s| s.recompute_retain_floor_());
-        pebb.publish_retain_();
     }
 }
 
@@ -262,26 +252,16 @@ fn release_page_ref_<T, H, A>(pebb: &Pebb<T, H, A>, state: &mut ReaderState_<T>)
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     if let Option::Some(handle) = state.page_ref_.take() {
         let new_gate = handle.detach_reader_();
         if (new_gate & STATE_MASK) == STATE_EVICTED && (new_gate & READER_MASK) == 0 {
             pebb.recycle_frame_(handle);
+        } else {
+            pebb.refresh_retain_();
         }
     }
-}
-
-fn advance_page_<T, H, A>(pebb: &Pebb<T, H, A>, state: &mut ReaderState_<T>, next_page: PageNo)
-where
-    T: Clone,
-    H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
-{
-    state.page_ = next_page;
-    state.offset_ = 0;
-    pebb.with_core_(|s| s.set_reader_page_(state.slot_, next_page));
-    pebb.publish_retain_();
 }
 
 fn read_decision_inner_<T, H, A>(
@@ -292,7 +272,7 @@ fn read_decision_inner_<T, H, A>(
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     let cap = pebb.capacity_();
     if demand.is_empty() {
@@ -308,25 +288,35 @@ where
         if let Option::Some(handle) = state.page_ref_ {
             let gate = handle.gate_();
             let page_state = gate & STATE_MASK;
-            if page_state == STATE_EVICTED {
-                release_page_ref_(pebb, state);
-                continue;
-            }
+            let written = handle.written_();
             if state.offset_ >= cap {
                 release_page_ref_(pebb, state);
-                advance_page_(pebb, state, state.page_.wrapping_add(1));
+                state.page_ = state.page_.wrapping_add(1);
+                state.offset_ = 0;
                 continue;
             }
-            let written = handle.written_();
+            if page_state == STATE_EVICTED {
+                if state.offset_ >= written {
+                    release_page_ref_(pebb, state);
+                    state.page_ = state.page_.wrapping_add(1);
+                    state.offset_ = 0;
+                    continue;
+                }
+                // 已淘汰但仍保留页帧的页：继续保留 reader 登记，异步缺页
+                // 读取该页；读完后再释放登记并前进。
+                break;
+            }
             if matches!(page_state, STATE_SEALED | STATE_EVICTING) && state.offset_ >= written {
                 release_page_ref_(pebb, state);
-                advance_page_(pebb, state, state.page_.wrapping_add(1));
+                state.page_ = state.page_.wrapping_add(1);
+                state.offset_ = 0;
                 continue;
             }
             break;
         } else {
             if state.offset_ >= cap {
-                advance_page_(pebb, state, state.page_.wrapping_add(1));
+                state.page_ = state.page_.wrapping_add(1);
+                state.offset_ = 0;
                 continue;
             }
             break;
@@ -336,10 +326,13 @@ where
     if let Option::Some(handle) = state.page_ref_ {
         let gate = handle.gate_();
         let page_state = gate & STATE_MASK;
-        // 上面循环已处理 EVICTED；这里再防御一次并发状态迁移。
         if page_state == STATE_EVICTED {
-            release_page_ref_(pebb, state);
-            return read_decision_inner_(pebb, state, demand);
+            // 页已交给 hibernator；保留页登记作为 reader 进度锚点，直到本页
+            // 读完（offset 达到 written）再从缺页路径取下一段。
+            return ReadDecision_::Cold {
+                page_: state.page_,
+                offset_: state.offset_,
+            };
         }
         let written = handle.written_();
         let avail = written.saturating_sub(state.offset_);
@@ -372,6 +365,7 @@ where
         PageClass::Hot(h) => match h.try_attach_reader_() {
             Result::Ok(()) => {
                 state.page_ref_ = Option::Some(h);
+                pebb.refresh_retain_();
                 read_decision_inner_(pebb, state, demand)
             }
             Result::Err(AttachError::Full) => {
@@ -407,7 +401,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
     K: TrCancellationToken,
 {
     loop {
@@ -459,7 +453,7 @@ where
                     }
                     Err(PebbConsumerError::Lost { next_page }) => {
                         let next = next_page.max(page_.wrapping_add(1));
-                        reader.advance_page_to_(next);
+                        reader.skip_to_page_(next);
                         return SomeOf::new_right(PebbConsumerError::Lost { next_page: next });
                     }
                     Err(other) => {
@@ -488,7 +482,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     type SegmRef<'f>
         = PebbSegmRef<'f, S, T, H, A>
@@ -506,7 +500,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     type ReadAsync<'f>
         = PebbReadAsync<'f, 'f, S, T, H, A>

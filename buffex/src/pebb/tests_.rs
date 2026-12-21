@@ -4,15 +4,23 @@
 //! compio 两个真实运行时下各跑一遍。
 
 use core::{
+    alloc::Layout,
     future::{Future, IntoFuture},
     mem::MaybeUninit,
     pin::pin,
     ptr::NonNull,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 
-use alloc::{alloc::Global, sync::Arc, vec, vec::Vec};
+use alloc::{
+    alloc::{AllocError, Allocator, Global},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
+
+use std::sync::Mutex;
 
 use abs_buff::{
     Demand, TrBuffFlush, TrBuffRead, TrBuffTryWrite, TrBuffWrite,
@@ -367,6 +375,59 @@ fn pebb_and_handles_are_send_sync_() {
     assert_send_sync::<PebbWriter<Arc<TestPebb>, u8, Blackhole, Global>>();
 }
 
+/// 验证 PEBB 只向分配器申请整页大小的内存，且不要求分配器实现 Clone/Default。
+/// - 手段：用自定义 `Allocator`（不实现 Clone/Default）创建 PEBB 并触发一次
+///   页分配；分配器记录每次 allocate/deallocate 的 layout 大小。
+/// - 判断：allocate 与 deallocate 都恰好收到 `page_size` 大小，没有小分配。
+#[test]
+fn allocator_only_sees_whole_pages_() {
+    let page_size = 1024usize;
+    let allocs = Arc::new(Mutex::new(Vec::new()));
+    let deallocs = Arc::new(Mutex::new(Vec::new()));
+    let alloc = TestAlloc_ {
+        page_size_: page_size,
+        alloc_sizes_: allocs.clone(),
+        dealloc_sizes_: deallocs.clone(),
+    };
+    let cfg = PebbConfig::new(PageSize::try_new(page_size).unwrap(), 2).unwrap();
+    {
+        let mut pebb = Pebb::<u8, Blackhole, TestAlloc_>::new_in(cfg, Blackhole::new(), alloc)
+            .expect("valid config");
+        let (mut writer, _reader) = pebb.split().expect("first reader");
+        let some = writer.try_write(&Demand::no_more_than(1));
+        let segm = some.pick_left().expect("should allocate one page");
+        drop(segm);
+    }
+    let allocs = allocs.lock().unwrap();
+    let deallocs = deallocs.lock().unwrap();
+    assert_eq!(&*allocs, &[page_size][..]);
+    assert_eq!(&*deallocs, &[page_size][..]);
+}
+
+struct TestAlloc_ {
+    page_size_: usize,
+    alloc_sizes_: Arc<Mutex<Vec<usize>>>,
+    dealloc_sizes_: Arc<Mutex<Vec<usize>>>,
+}
+
+unsafe impl Allocator for TestAlloc_ {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        assert_eq!(layout.size(), self.page_size_);
+        self.alloc_sizes_.lock().unwrap().push(layout.size());
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        assert_eq!(layout.size(), self.page_size_);
+        self.dealloc_sizes_.lock().unwrap().push(layout.size());
+        // SAFETY: `ptr`/`layout` 来自本分配器对 `Global::allocate` 的转发，
+        // 调用方保证只归还一次。
+        unsafe {
+            Global.deallocate(ptr, layout);
+        }
+    }
+}
+
 /// 验证配置错误：页大小非法、页数太少、零大小元素都被拒绝。
 /// - 手段：分别构造非法 `PageSize`、非法 `PebbConfig`，并用 `()` 作为元素类型。
 /// - 判断：对应调用返回 `Err`，且错误变体匹配。
@@ -409,11 +470,12 @@ fn page_gate_rejects_full_and_evicting_() {
     let header = PageHeader {
         gate_: AtomicU32::new(STATE_SEALED | READER_MASK),
         written_: AtomicU32::new(0),
+        page_: AtomicU64::new(0),
+        all_next_: AtomicPtr::new(core::ptr::null_mut()),
     };
     let dummy = 0u8;
     let handle = PageHandle::<u8> {
         page_: 0,
-        frame_: 0,
         header_: NonNull::from(&header),
         data_: NonNull::from(&dummy),
     };

@@ -5,60 +5,65 @@
 //! [`ParkAsync`] 挂起；`ParkAsync` 在登记 waker 后会复检 `epoch`，因此不会
 //! 丢失发生在“检查条件”和“登记等待”之间的唤醒。
 //!
-//! 这是一个广播式等待队列（所有等待者都被唤醒后各自重试条件），初版优先保证
-//! 协议简单；后续可以按 `Demand`/页号做定向唤醒。
+//! 等待节点内嵌在 [`ParkFuture`] 中，节点地址由 `Pin` 保证稳定；队列本身只
+//! 保存侵入式单链表的头指针，不向分配器申请任何小块内存。队列锁只覆盖链表
+//! 节点的挂入/摘除，`Waker::wake` 一律放到锁外执行。
+//!
+//! 注：`atomic_sync` 的 CooperativeRwLock Arena 版本只把 Arena 节点池作为
+//! 读写锁内部实现对外暴露，没有公开可复用的通用等待队列类型；本实现沿用
+//! “稳定节点 + 原子链表 + 锁内摘链、锁外 wake”的同一思路，但节点不向
+//! Arena 分配，避免在 PEBB 中引入额外的小块分配与分配器 Clone 约束。
 
 use core::{
-    future::{self, Future, IntoFuture},
-    marker::PhantomData,
+    future::{Future, IntoFuture},
+    marker::PhantomPinned,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU64, Ordering},
     task::{Context, Poll, Waker},
 };
 
-use alloc::{alloc::Allocator, vec::Vec};
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 
 use abs_buff::x_deps::abs_cancel;
 use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
 
-struct WaitEntry_ {
-    id_: u64,
-    waker_: Waker,
+/// 队列表中的一个节点；由 [`ParkFuture`] 内嵌持有。
+///
+/// 节点只在 future 已 pin 之后挂入队列，Drop 时先摘链再释放，因此节点地址
+/// 在挂链期间保持不变。
+struct WaitNode_ {
+    next_: AtomicPtr<WaitNode_>,
+    waker_: Option<Waker>,
 }
 
-struct WaitQueueInner_<A>
-where
-    A: Allocator + Clone,
-{
-    entries_: Vec<WaitEntry_, A>,
-    alloc_: A,
-    next_id_: u64,
+impl WaitNode_ {
+    const fn new_() -> Self {
+        WaitNode_ {
+            next_: AtomicPtr::new(core::ptr::null_mut()),
+            waker_: Option::None,
+        }
+    }
+}
+
+struct WaitQueueInner_ {
+    head_: AtomicPtr<WaitNode_>,
 }
 
 /// 广播式等待队列。
-pub(crate) struct WaitQueue<A>
-where
-    A: Allocator + Clone,
-{
-    inner_: SpinningMutexOwned<WaitQueueInner_<A>>,
+pub(crate) struct WaitQueue {
+    inner_: SpinningMutexOwned<WaitQueueInner_>,
 }
 
-impl<A> WaitQueue<A>
-where
-    A: Allocator + Clone,
-{
-    pub(crate) fn new_in(alloc: A) -> Self {
+impl WaitQueue {
+    pub(crate) fn new() -> Self {
         WaitQueue {
             inner_: SpinningMutexOwned::new_owned(WaitQueueInner_ {
-                entries_: Vec::new_in(alloc.clone()),
-                alloc_: alloc,
-                next_id_: 0,
+                head_: AtomicPtr::new(core::ptr::null_mut()),
             }),
         }
     }
 
-    fn with_inner_<R>(&self, f: impl FnOnce(&mut WaitQueueInner_<A>) -> R) -> R {
+    fn with_inner_<R>(&self, f: impl FnOnce(&mut WaitQueueInner_) -> R) -> R {
         let mut session = self.inner_.lock_session();
         let mut guard = match session.lock().wait() {
             Result::Ok(guard) => guard,
@@ -69,56 +74,86 @@ where
         f(&mut guard)
     }
 
-    fn register_(&self, waker: Waker) -> u64 {
+    /// 把节点挂到队头。
+    fn register_(&self, node: core::ptr::NonNull<WaitNode_>, waker: Waker) {
         self.with_inner_(|inner| {
-            let id = inner.next_id_;
-            inner.next_id_ = inner.next_id_.wrapping_add(1);
-            inner.entries_.push(WaitEntry_ {
-                id_: id,
-                waker_: waker,
-            });
-            id
-        })
-    }
-
-    fn unregister_(&self, id: u64) {
-        self.with_inner_(|inner| {
-            inner.entries_.retain(|e| e.id_ != id);
+            // SAFETY: `node` 指向一个已 pin 的 `ParkFuture` 内嵌节点；队列
+            // 锁串行化对链表和节点字段的访问，挂入前后节点都保持有效。
+            unsafe {
+                let old = inner.head_.load(Ordering::Relaxed);
+                (*node.as_ptr()).next_.store(old, Ordering::Relaxed);
+                (*node.as_ptr()).waker_ = Option::Some(waker);
+                inner.head_.store(node.as_ptr(), Ordering::Relaxed);
+            }
         });
     }
 
-    /// 取出当前全部等待者（唤醒在锁外进行）。
-    fn drain_(&self) -> Vec<WaitEntry_, A> {
+    /// 按地址把节点从链表中摘下，返回被摘下的 waker（由调用方在锁外 drop）。
+    fn unregister_(&self, node: core::ptr::NonNull<WaitNode_>) -> Option<Waker> {
         self.with_inner_(|inner| {
-            let empty = Vec::new_in(inner.alloc_.clone());
-            core::mem::replace(&mut inner.entries_, empty)
+            // SAFETY: 同 `register_`；这里只在锁内比较/修改裸指针链接。
+            unsafe {
+                let target = node.as_ptr();
+                let mut prev: *mut WaitNode_ = core::ptr::null_mut();
+                let mut cur = inner.head_.load(Ordering::Relaxed);
+                while !cur.is_null() {
+                    if cur == target {
+                        let next = (*cur).next_.load(Ordering::Relaxed);
+                        if prev.is_null() {
+                            inner.head_.store(next, Ordering::Relaxed);
+                        } else {
+                            (*prev).next_.store(next, Ordering::Relaxed);
+                        }
+                        (*cur).next_.store(core::ptr::null_mut(), Ordering::Relaxed);
+                        return (*cur).waker_.take();
+                    }
+                    prev = cur;
+                    cur = (*cur).next_.load(Ordering::Relaxed);
+                }
+                Option::None
+            }
         })
     }
 
-    /// 唤醒所有等待者。
+    /// 逐个摘下节点并在锁外 wake。
     pub(crate) fn wake_all_(&self) {
-        let entries = self.drain_();
-        for entry in entries {
-            entry.waker_.wake();
+        loop {
+            let (waker, more) = self.with_inner_(|inner| {
+                // SAFETY: 链表节点都在各自 future 的 pin 生命周期内；锁内摘链
+                // 之后不再访问节点本身，只把 Waker 带出锁外。
+                unsafe {
+                    let node = inner.head_.load(Ordering::Relaxed);
+                    if node.is_null() {
+                        return (Option::None, false);
+                    }
+                    let next = (*node).next_.load(Ordering::Relaxed);
+                    inner.head_.store(next, Ordering::Relaxed);
+                    (*node)
+                        .next_
+                        .store(core::ptr::null_mut(), Ordering::Relaxed);
+                    let waker = (*node).waker_.take();
+                    (waker, true)
+                }
+            });
+            if !more {
+                break;
+            }
+            if let Option::Some(waker) = waker {
+                waker.wake();
+            }
         }
     }
 }
 
 /// 在 `epoch` 不变的情况下挂起当前任务；被唤醒或取消时返回。
-pub(crate) struct ParkAsync<'a, A>
-where
-    A: Allocator + Clone,
-{
+pub(crate) struct ParkAsync<'a> {
     epoch_: &'a AtomicU64,
-    waits_: &'a WaitQueue<A>,
+    waits_: &'a WaitQueue,
     snapshot_: u64,
 }
 
-impl<'a, A> ParkAsync<'a, A>
-where
-    A: Allocator + Clone,
-{
-    pub(crate) const fn new_(epoch: &'a AtomicU64, waits: &'a WaitQueue<A>, snapshot: u64) -> Self {
+impl<'a> ParkAsync<'a> {
+    pub(crate) const fn new_(epoch: &'a AtomicU64, waits: &'a WaitQueue, snapshot: u64) -> Self {
         ParkAsync {
             epoch_: epoch,
             waits_: waits,
@@ -127,35 +162,27 @@ where
     }
 }
 
-impl<'a, A> IntoFuture for ParkAsync<'a, A>
-where
-    A: Allocator + Clone,
-{
-    type IntoFuture = ParkFuture<'a, A, NonCancellableToken>;
+impl<'a> IntoFuture for ParkAsync<'a> {
+    type IntoFuture = ParkFuture<'a, NonCancellableToken>;
     type Output = bool;
 
     fn into_future(self) -> Self::IntoFuture {
-        let epoch_ = self.epoch_;
-        let waits_ = self.waits_;
-        let snapshot_ = self.snapshot_;
         ParkFuture {
-            epoch_,
-            waits_,
-            snapshot_,
+            epoch_: self.epoch_,
+            waits_: self.waits_,
+            snapshot_: self.snapshot_,
             cancel_: Option::Some(NonCancellableToken::new()),
             cancel_sig_: Option::None,
-            id_: Option::None,
-            _marker_: PhantomData,
+            node_: WaitNode_::new_(),
+            registered_: false,
+            _pinned_: PhantomPinned,
         }
     }
 }
 
-impl<'a, A> TrMayCancel<'a> for ParkAsync<'a, A>
-where
-    A: Allocator + Clone,
-{
+impl<'a> TrMayCancel<'a> for ParkAsync<'a> {
     type MayCancelFuture<'f, C>
-        = ParkFuture<'a, A, C>
+        = ParkFuture<'a, C>
     where
         'f: 'a,
         Self: 'f,
@@ -167,42 +194,43 @@ where
     where
         C: 'a + TrCancellationToken,
     {
-        let epoch_ = self.epoch_;
-        let waits_ = self.waits_;
-        let snapshot_ = self.snapshot_;
         ParkFuture {
-            epoch_,
-            waits_,
-            snapshot_,
+            epoch_: self.epoch_,
+            waits_: self.waits_,
+            snapshot_: self.snapshot_,
             cancel_: Option::Some(cancel),
             cancel_sig_: Option::None,
-            id_: Option::None,
-            _marker_: PhantomData,
+            node_: WaitNode_::new_(),
+            registered_: false,
+            _pinned_: PhantomPinned,
         }
     }
 }
 
-pub(crate) struct ParkFuture<'a, A, K>
+/// 内嵌等待节点的 park future。
+pub(crate) struct ParkFuture<'a, K>
 where
-    A: Allocator + Clone,
     K: TrCancellationToken,
 {
     epoch_: &'a AtomicU64,
-    waits_: &'a WaitQueue<A>,
+    waits_: &'a WaitQueue,
     snapshot_: u64,
     cancel_: Option<K>,
     cancel_sig_: Option<<K::ChildToken as TrCancellationToken>::Cancellation>,
-    id_: Option<u64>,
-    _marker_: PhantomData<&'a ()>,
+    node_: WaitNode_,
+    registered_: bool,
+    _pinned_: PhantomPinned,
 }
 
-impl<'a, A, K> ParkFuture<'a, A, K>
+impl<'a, K> ParkFuture<'a, K>
 where
-    A: Allocator + Clone,
     K: TrCancellationToken,
 {
     fn is_cancelled_(&self) -> bool {
-        self.cancel_.as_ref().is_some_and(|tok| tok.is_cancelled())
+        match self.cancel_.as_ref() {
+            Option::Some(tok) => tok.is_cancelled(),
+            Option::None => true,
+        }
     }
 
     fn epoch_changed_(&self) -> bool {
@@ -210,23 +238,30 @@ where
     }
 
     fn unregister_(&mut self) {
-        if let Option::Some(id) = self.id_.take() {
-            self.waits_.unregister_(id);
+        if self.registered_ {
+            self.registered_ = false;
+            let node = core::ptr::NonNull::from(&mut self.node_);
+            let old_waker = self.waits_.unregister_(node);
+            drop(old_waker);
         }
+    }
+
+    fn register_(&mut self, waker: Waker) {
+        let node = core::ptr::NonNull::from(&mut self.node_);
+        self.waits_.register_(node, waker);
+        self.registered_ = true;
     }
 }
 
-impl<'a, A, K> Future for ParkFuture<'a, A, K>
+impl<'a, K> Future for ParkFuture<'a, K>
 where
-    A: Allocator + Clone,
     K: TrCancellationToken,
 {
     type Output = bool;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `ParkFuture` 的字段都可以安全地 pin 在 future 内部；我们只
-        // 在析构前逐字段访问，不会移动 `cancel_sig_`（它只在 `poll`/`Drop`
-        // 中被以 Pin 借用）。
+        // SAFETY: 本 future 含 `PhantomPinned`，且节点只在已 pin 后挂链；这里
+        // 从 Pin 借出可变引用不会移动任何字段。
         let this = unsafe { self.get_unchecked_mut() };
 
         if this.epoch_changed_() {
@@ -238,23 +273,37 @@ where
             return Poll::Ready(true);
         }
 
-        if this.id_.is_none() {
-            // 首次挂起：登记 waker，并让 cancellation signal 也注册当前 waker。
-            let id = this.waits_.register_(cx.waker().clone());
-            this.id_ = Option::Some(id);
-
+        if this.cancel_sig_.is_none() {
             let child = match this.cancel_.as_ref() {
                 Option::Some(tok) => tok.child_token(),
                 Option::None => {
-                    // 构造时总会放入一个 token；若状态被破坏，按已取消处理而
-                    // 不是 panic。
                     this.unregister_();
                     return Poll::Ready(true);
                 }
             };
             this.cancel_sig_ = Option::Some(child.cancellation());
+        }
 
-            // 复检：登记期间可能已经发生事件或取消。
+        // 让 cancellation signal 也登记当前 waker。
+        if let Option::Some(sig) = this.cancel_sig_.as_mut() {
+            let pinned = unsafe { Pin::new_unchecked(sig) };
+            if pinned.poll(cx).is_ready() {
+                this.unregister_();
+                return Poll::Ready(true);
+            }
+        }
+
+        if !this.registered_ {
+            if this.epoch_changed_() {
+                return Poll::Ready(false);
+            }
+            if this.is_cancelled_() {
+                return Poll::Ready(true);
+            }
+            let waker = cx.waker().clone();
+            this.register_(waker);
+
+            // 登记期间事件/取消可能已经发生，必须复检。
             if this.epoch_changed_() {
                 this.unregister_();
                 return Poll::Ready(false);
@@ -265,42 +314,15 @@ where
             }
         }
 
-        if let Option::Some(sig) = this.cancel_sig_.as_mut() {
-            let pinned = unsafe { Pin::new_unchecked(sig) };
-            if pinned.poll(cx).is_ready() {
-                this.unregister_();
-                return Poll::Ready(true);
-            }
-        }
-
-        if this.epoch_changed_() {
-            this.unregister_();
-            return Poll::Ready(false);
-        }
-        if this.is_cancelled_() {
-            this.unregister_();
-            return Poll::Ready(true);
-        }
         Poll::Pending
     }
 }
 
-impl<'a, A, K> Drop for ParkFuture<'a, A, K>
+impl<'a, K> Drop for ParkFuture<'a, K>
 where
-    A: Allocator + Clone,
     K: TrCancellationToken,
 {
     fn drop(&mut self) {
-        if let Option::Some(id) = self.id_.take() {
-            self.waits_.unregister_(id);
-        }
+        self.unregister_();
     }
-}
-
-/// 供 `ParkAsync` 的 future 类型使用：校验 `future::Ready` 不是这里的依赖。
-#[allow(dead_code)]
-fn _assert_ready_may_cancel<'a, T: 'a>()
-where
-    future::Ready<T>: TrMayCancel<'a>,
-{
 }

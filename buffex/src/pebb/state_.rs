@@ -1,4 +1,10 @@
-//! PEBB 核心：页帧池、页状态队列、reader 注册表与等待通知。
+//! PEBB 核心：页帧侵入式链表、页状态扫描、水位与等待通知。
+//!
+//! 核心不持有任何 `Vec` 或其它小块容器；所有页帧通过页头里的 `all_next_`
+//! 串成一条侵入式链表。由于页数受 `max_pages` 限制，按页遍历这条链表即可完成
+//! 页号查找、hot page 选择、最近 reader 进度计算与空闲页帧查找。
+//!
+//! 向分配器申请的只有整页大小的内存；复用页帧时保留链表链接，只重置页头状态。
 
 use core::{
     alloc::Layout as CoreLayout,
@@ -7,10 +13,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use alloc::{
-    alloc::{Allocator, Global},
-    vec::Vec,
-};
+use alloc::alloc::{Allocator, Global};
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 
 use super::{
@@ -18,8 +21,9 @@ use super::{
     error_::PebbConsumerError,
     hib_::{Blackhole, TrHibernator},
     page_::{
-        Frame, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED, STATE_EVICTING,
-        STATE_SEALED, STATE_WRITING, init_page_header_,
+        FREE_PAGE_, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED, STATE_EVICTING,
+        STATE_MASK, STATE_SEALED, STATE_WRITING, init_new_page_header_, is_hot_state_,
+        reset_page_header_,
     },
     park_::WaitQueue,
     reader_::PebbReader,
@@ -69,13 +73,13 @@ fn page_geometry_<T>(page_size: usize) -> Result<PageGeometry_, PebbConfigError>
     })
 }
 
-/// 页在核心表里的分类。
+/// 页在核心里的分类。
 pub(crate) enum PageClass<T> {
     /// 可接受新 reader 的 hot page。
     Hot(PageHandle<T>),
     /// 正在淘汰；对已登记 reader 可读，但不再接受新 reader。
     Evicting,
-    /// 已经从核心表中移除，只能走 hibernator 缺页路径。
+    /// 已不在页帧中，只能走 hibernator 缺页路径。
     Cold,
     /// 尚未分配（页号在当前生产端之后）。
     Future,
@@ -84,38 +88,38 @@ pub(crate) enum PageClass<T> {
 pub(crate) struct CoreState<T, A>
 where
     T: Clone,
-    A: Allocator + Clone,
+    A: Allocator,
 {
-    pub(crate) frames_: Vec<Frame<T>, A>,
-    pub(crate) free_frames_: Vec<usize, A>,
-    pub(crate) hot_: Vec<PageNo, A>,
-    pub(crate) hot_head_: usize,
-    pub(crate) table_: Vec<Option<PageHandle<T>>, A>,
+    frames_head_: Option<NonNull<PageHeader>>,
+    frame_count_: usize,
+    hot_count_: usize,
     pub(crate) next_page_: PageNo,
     pub(crate) tail_: Option<PageHandle<T>>,
     pub(crate) evicting_: Option<PageHandle<T>>,
-    pub(crate) readers_: Vec<Option<PageNo>, A>,
-    pub(crate) free_reader_slots_: Vec<usize, A>,
-    pub(crate) retain_floor_: PageNo,
-    pub(crate) alloc_: A,
-    pub(crate) page_layout_: CoreLayout,
-    pub(crate) data_offset_: usize,
-    pub(crate) max_pages_: usize,
+    retain_floor_: PageNo,
+    alloc_: A,
+    page_layout_: CoreLayout,
+    data_offset_: usize,
+    capacity_: usize,
+    max_pages_: usize,
     pub(crate) high_water_: usize,
 }
 
 impl<T, A> Drop for CoreState<T, A>
 where
     T: Clone,
-    A: Allocator + Clone,
+    A: Allocator,
 {
     fn drop(&mut self) {
-        for frame in self.frames_.iter() {
-            let base = frame.base_.as_ptr();
-            let header = unsafe { base.cast::<PageHeader>().as_ref() };
-            let written = header
-                .map(|h| h.written_.load(Ordering::Acquire) as usize)
-                .unwrap_or(0);
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心分配、在销毁前仍然存活的页帧。
+            let (next, written, base) = unsafe {
+                let h = header.as_ref();
+                let next = h.all_next_.load(Ordering::Relaxed);
+                let written = h.written_.load(Ordering::Acquire) as usize;
+                (NonNull::new(next), written, header.as_ptr().cast::<u8>())
+            };
             if written != 0 {
                 let data = unsafe { base.add(self.data_offset_).cast::<T>() };
                 // SAFETY: `written` 是页头发布的已初始化单元数；Pebb 销毁
@@ -127,8 +131,10 @@ where
             // SAFETY: 帧由本 allocator 以 `page_layout_` 分配，且只在此处
             // 归还一次。
             unsafe {
-                self.alloc_.deallocate(frame.base_, self.page_layout_);
+                self.alloc_
+                    .deallocate(NonNull::new_unchecked(base), self.page_layout_);
             }
+            cur = next;
         }
     }
 }
@@ -136,154 +142,140 @@ where
 impl<T, A> CoreState<T, A>
 where
     T: Clone,
-    A: Allocator + Clone,
+    A: Allocator,
 {
     fn new_(config: PebbConfig, geom: PageGeometry_, alloc: A) -> Self {
         CoreState {
-            frames_: Vec::new_in(alloc.clone()),
-            free_frames_: Vec::new_in(alloc.clone()),
-            hot_: Vec::new_in(alloc.clone()),
-            hot_head_: 0,
-            table_: Vec::new_in(alloc.clone()),
+            frames_head_: Option::None,
+            frame_count_: 0,
+            hot_count_: 0,
             next_page_: 0,
             tail_: Option::None,
             evicting_: Option::None,
-            readers_: Vec::new_in(alloc.clone()),
-            free_reader_slots_: Vec::new_in(alloc.clone()),
             retain_floor_: 0,
             alloc_: alloc,
             page_layout_: geom.layout_,
             data_offset_: geom.data_offset_,
+            capacity_: geom.capacity_,
             max_pages_: config.max_pages_(),
             high_water_: config.high_water_(),
         }
     }
 
     // ------------------------------------------------------------------
-    // 页帧
+    // 页帧与侵入式链表
     // ------------------------------------------------------------------
 
-    pub(crate) fn frame_handle_(&self, page: PageNo, frame_idx: usize) -> PageHandle<T> {
-        let base = unsafe { self.frames_.get_unchecked(frame_idx).base_ };
-        let header = unsafe { NonNull::new_unchecked(base.as_ptr().cast::<PageHeader>()) };
-        let data =
-            unsafe { NonNull::new_unchecked(base.as_ptr().add(self.data_offset_).cast::<T>()) };
+    fn page_handle_from_header_(&self, header: NonNull<PageHeader>, page: PageNo) -> PageHandle<T> {
+        let base = header.as_ptr().cast::<u8>();
+        let data = unsafe { NonNull::new_unchecked(base.add(self.data_offset_).cast::<T>()) };
         PageHandle {
             page_: page,
-            frame_: frame_idx,
             header_: header,
             data_: data,
         }
     }
 
-    pub(crate) fn alloc_frame_(&mut self) -> Result<usize, ()> {
-        if let Some(idx) = self.free_frames_.pop() {
-            return Ok(idx);
+    fn find_free_frame_(&self) -> Option<NonNull<PageHeader>> {
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心仍然存活的页帧。
+            let (page, next) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.page_.load(Ordering::Relaxed),
+                    NonNull::new(h.all_next_.load(Ordering::Relaxed)),
+                )
+            };
+            if page == FREE_PAGE_ {
+                return Option::Some(header);
+            }
+            cur = next;
         }
-        if self.frames_.len() >= self.max_pages_ {
+        Option::None
+    }
+
+    fn alloc_new_frame_(&mut self, page: PageNo) -> Result<NonNull<PageHeader>, ()> {
+        if self.frame_count_ >= self.max_pages_ {
             return Err(());
         }
         let allocation = self.alloc_.allocate(self.page_layout_).map_err(|_| ())?;
-        let base = unsafe { NonNull::new_unchecked(allocation.as_ptr() as *mut u8) };
-        init_page_header_(base);
-        self.frames_.push(Frame::new_(base));
-        Ok(self.frames_.len() - 1)
+        let base = NonNull::new(allocation.as_ptr() as *mut u8).ok_or(())?;
+        let header = base.cast::<PageHeader>();
+        init_new_page_header_(header, page, self.frames_head_);
+        self.frames_head_ = Option::Some(header);
+        self.frame_count_ += 1;
+        Ok(header)
     }
 
     pub(crate) fn new_page_(&mut self) -> Result<PageHandle<T>, ()> {
         let page = self.next_page_;
-        let frame_idx = self.alloc_frame_()?;
-        let frame_base = unsafe { self.frames_.get_unchecked(frame_idx).base_ };
-        init_page_header_(frame_base);
-        let handle = self.frame_handle_(page, frame_idx);
-        self.table_insert_(handle);
-        self.hot_push_(page);
+        debug_assert!(page != FREE_PAGE_);
+        let header = match self.find_free_frame_() {
+            Option::Some(header) => {
+                reset_page_header_(header, page);
+                header
+            }
+            Option::None => self.alloc_new_frame_(page)?,
+        };
+        let handle = self.page_handle_from_header_(header, page);
+        self.hot_count_ += 1;
         self.next_page_ = page.wrapping_add(1);
         self.tail_ = Option::Some(handle);
         self.recompute_retain_floor_();
         Ok(handle)
     }
 
-    pub(crate) fn recycle_claim_(&mut self, frame_idx: usize) {
-        self.free_frames_.push(frame_idx);
-        self.recompute_retain_floor_();
+    pub(crate) fn find_page_handle_(&self, page: PageNo) -> Option<PageHandle<T>> {
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心仍然存活的页帧。
+            let (header_page, next) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.page_.load(Ordering::Relaxed),
+                    NonNull::new(h.all_next_.load(Ordering::Relaxed)),
+                )
+            };
+            if header_page == page {
+                return Option::Some(self.page_handle_from_header_(header, page));
+            }
+            cur = next;
+        }
+        Option::None
     }
 
     // ------------------------------------------------------------------
-    // 页表与 hot 队列
+    // hot page 与淘汰
     // ------------------------------------------------------------------
-
-    pub(crate) fn table_slot_(&self, page: PageNo) -> usize {
-        (page % (self.max_pages_ as u64)) as usize
-    }
-
-    pub(crate) fn table_lookup_(&self, page: PageNo) -> Option<PageHandle<T>> {
-        let slot = self.table_slot_(page);
-        self.table_
-            .get(slot)
-            .and_then(|entry| *entry)
-            .filter(|h| h.page_ == page)
-    }
-
-    pub(crate) fn table_insert_(&mut self, handle: PageHandle<T>) {
-        let slot = self.table_slot_(handle.page_);
-        if self.table_.len() <= slot {
-            self.table_.resize_with(slot + 1, || Option::None);
-        }
-        self.table_.insert(slot, Option::Some(handle));
-    }
-
-    pub(crate) fn table_remove_(&mut self, page: PageNo) {
-        let slot = self.table_slot_(page);
-        if let Some(entry) = self.table_.get_mut(slot)
-            && entry.is_some_and(|h| h.page_ == page)
-        {
-            *entry = Option::None;
-        }
-    }
 
     pub(crate) fn hot_len_(&self) -> usize {
-        self.hot_.len() - self.hot_head_
+        self.hot_count_
     }
 
-    pub(crate) fn hot_front_(&self) -> Option<PageNo> {
-        self.hot_.get(self.hot_head_).copied()
-    }
-
-    pub(crate) fn hot_push_(&mut self, page: PageNo) {
-        self.hot_.push(page);
-    }
-
-    pub(crate) fn hot_pop_front_(&mut self) -> Option<PageNo> {
-        let page = self.hot_.get(self.hot_head_).copied()?;
-        self.hot_head_ += 1;
-        if self.hot_head_ == self.hot_.len() {
-            self.hot_.clear();
-            self.hot_head_ = 0;
-        } else if self.hot_head_ >= 64 && self.hot_head_ * 2 >= self.hot_.len() {
-            let keep = self.hot_.len() - self.hot_head_;
-            self.hot_.copy_within(self.hot_head_.., 0);
-            self.hot_.truncate(keep);
-            self.hot_head_ = 0;
-        }
-        Option::Some(page)
-    }
-
-    pub(crate) fn oldest_hot_handle_(&mut self) -> Option<PageHandle<T>> {
-        loop {
-            let page = self.hot_front_()?;
-            match self.table_lookup_(page) {
-                Some(h) if h.is_hot_() => return Option::Some(h),
-                _ => {
-                    self.hot_pop_front_();
-                    continue;
-                }
+    pub(crate) fn oldest_hot_handle_(&self) -> Option<PageHandle<T>> {
+        let mut best: Option<(PageNo, NonNull<PageHeader>)> = Option::None;
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心仍然存活的页帧。
+            let (page, gate, next) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.page_.load(Ordering::Relaxed),
+                    h.gate_.load(Ordering::Acquire),
+                    NonNull::new(h.all_next_.load(Ordering::Relaxed)),
+                )
+            };
+            if page != FREE_PAGE_ && is_hot_state_(gate) && best.is_none_or(|(old, _)| page < old) {
+                best = Option::Some((page, header));
             }
+            cur = next;
         }
+        best.map(|(page, header)| self.page_handle_from_header_(header, page))
     }
 
     pub(crate) fn classify_page_(&self, page: PageNo) -> PageClass<T> {
-        if let Some(handle) = self.table_lookup_(page) {
+        if let Option::Some(handle) = self.find_page_handle_(page) {
             return match handle.state_() {
                 STATE_WRITING | STATE_SEALED => PageClass::Hot(handle),
                 STATE_EVICTING => PageClass::Evicting,
@@ -298,13 +290,9 @@ where
         }
     }
 
-    // ------------------------------------------------------------------
-    // 淘汰与封页
-    // ------------------------------------------------------------------
-
-    /// 把当前尾页从 WRITING 封为 SEALED，并让 tail_ 归空。
+    /// 把当前尾页从 `WRITING` 封为 `SEALED`，并让 `tail_` 归空。
     pub(crate) fn seal_tail_(&mut self) -> Result<Option<PageHandle<T>>, ()> {
-        let Some(handle) = self.tail_.take() else {
+        let Option::Some(handle) = self.tail_.take() else {
             return Ok(Option::None);
         };
         if handle.state_() != STATE_WRITING {
@@ -312,89 +300,86 @@ where
             return Ok(Option::None);
         }
         match handle.try_transition_(STATE_WRITING, STATE_SEALED) {
-            Ok(_) => {
+            Result::Ok(_) => {
                 self.recompute_retain_floor_();
                 Ok(Option::Some(handle))
             }
-            Err(_) => {
+            Result::Err(_) => {
                 self.tail_ = Option::Some(handle);
                 Err(())
             }
         }
     }
 
-    /// 选最旧的 SEALED 页并开始淘汰（状态切到 EVICTING）。
+    /// 选最旧的完整 `SEALED` 页并开始淘汰（状态切到 `EVICTING`）。
+    ///
+    /// 只淘汰写满的页：`written_` 必须等于单页容量。
     pub(crate) fn start_eviction_(&mut self) -> Option<PageHandle<T>> {
-        loop {
-            let page = self.hot_front_()?;
-            let handle = match self.table_lookup_(page) {
-                Some(h) => h,
-                None => {
-                    self.hot_pop_front_();
-                    continue;
-                }
+        let mut best: Option<(PageNo, NonNull<PageHeader>)> = Option::None;
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心仍然存活的页帧。
+            let (page, gate, written, next) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.page_.load(Ordering::Relaxed),
+                    h.gate_.load(Ordering::Acquire),
+                    h.written_.load(Ordering::Acquire) as usize,
+                    NonNull::new(h.all_next_.load(Ordering::Relaxed)),
+                )
             };
-            if handle.state_() != STATE_SEALED {
-                if !handle.is_hot_() {
-                    self.hot_pop_front_();
-                    continue;
-                }
-                return Option::None;
+            if page != FREE_PAGE_
+                && (gate & STATE_MASK) == STATE_SEALED
+                && written == self.capacity_
+                && best.is_none_or(|(old, _)| page < old)
+            {
+                best = Option::Some((page, header));
             }
-            match handle.try_transition_(STATE_SEALED, STATE_EVICTING) {
-                Ok(_) => {
-                    self.hot_pop_front_();
-                    self.evicting_ = Option::Some(handle);
-                    self.recompute_retain_floor_();
-                    return Option::Some(handle);
-                }
-                Err(_) => {
-                    if !handle.is_hot_() {
-                        self.hot_pop_front_();
-                    } else {
-                        return Option::None;
-                    }
-                }
+            cur = next;
+        }
+        let (page, header) = best?;
+        let handle = self.page_handle_from_header_(header, page);
+        match handle.try_transition_(STATE_SEALED, STATE_EVICTING) {
+            Result::Ok(_) => {
+                self.hot_count_ = self.hot_count_.saturating_sub(1);
+                self.evicting_ = Option::Some(handle);
+                self.recompute_retain_floor_();
+                Option::Some(handle)
             }
+            Result::Err(_) => Option::None,
         }
     }
 
-    // ------------------------------------------------------------------
-    // reader 注册表
-    // ------------------------------------------------------------------
-
-    pub(crate) fn alloc_reader_slot_(&mut self, page: PageNo) -> usize {
-        if let Some(idx) = self.free_reader_slots_.pop() {
-            self.readers_[idx] = Option::Some(page);
-            idx
-        } else {
-            let idx = self.readers_.len();
-            self.readers_.push(Option::Some(page));
-            idx
-        }
-    }
-
-    pub(crate) fn free_reader_slot_(&mut self, idx: usize) {
-        if let Some(slot) = self.readers_.get_mut(idx) {
-            *slot = Option::None;
-            self.free_reader_slots_.push(idx);
-            self.recompute_retain_floor_();
-        }
-    }
-
-    pub(crate) fn set_reader_page_(&mut self, idx: usize, page: PageNo) {
-        if let Some(slot) = self.readers_.get_mut(idx) {
-            *slot = Option::Some(page);
-            self.recompute_retain_floor_();
-        }
-    }
-
+    /// 最近 reader 进度：取所有仍有 reader 登记的页号最小值。
+    ///
+    /// 已 `EVICTED` 的页在 reader 读完该页前保留登记，因此慢读者跨过淘汰页时
+    /// 仍能压住保留水位；没有 reader 登记时退化为最旧的 hot page，再退化为
+    /// `next_page_`。
     pub(crate) fn recompute_retain_floor_(&mut self) {
-        let min_reader = self.readers_.iter().filter_map(|slot| *slot).min();
-        self.retain_floor_ = match min_reader {
-            Some(page) => page,
-            None => self.hot_front_().unwrap_or(self.next_page_),
-        };
+        let mut min_reader: Option<PageNo> = Option::None;
+        let mut min_hot: Option<PageNo> = Option::None;
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心仍然存活的页帧。
+            let (page, gate, next) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.page_.load(Ordering::Relaxed),
+                    h.gate_.load(Ordering::Acquire),
+                    NonNull::new(h.all_next_.load(Ordering::Relaxed)),
+                )
+            };
+            if page != FREE_PAGE_ {
+                if (gate & READER_MASK) != 0 && min_reader.is_none_or(|old| page < old) {
+                    min_reader = Option::Some(page);
+                }
+                if is_hot_state_(gate) && min_hot.is_none_or(|old| page < old) {
+                    min_hot = Option::Some(page);
+                }
+            }
+            cur = next;
+        }
+        self.retain_floor_ = min_reader.or(min_hot).unwrap_or(self.next_page_);
     }
 }
 
@@ -415,16 +400,15 @@ pub struct Pebb<T = u8, H = Blackhole, A = Global>
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     hib_: H,
     capacity_: usize,
     core_: SpinningMutexOwned<CoreState<T, A>>,
-    waits_: WaitQueue<A>,
+    waits_: WaitQueue,
     epoch_: AtomicU64,
     closed_: AtomicBool,
     retain_pub_: SpinningMutexOwned<Option<PageNo>>,
-    _marker_: core::marker::PhantomData<T>,
 }
 
 impl<T, H> Pebb<T, H, Global>
@@ -452,9 +436,11 @@ impl<T, H, A> Pebb<T, H, A>
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     /// 用指定分配器构造 PEBB。
+    ///
+    /// 只向分配器申请整页大小的内存，不要求 `A: Clone` 或 `A: Default`。
     ///
     /// # Examples
     ///
@@ -477,11 +463,10 @@ where
             hib_: hibernator,
             capacity_: capacity,
             core_: SpinningMutexOwned::new_owned(core),
-            waits_: WaitQueue::new_in(A::default()),
+            waits_: WaitQueue::new(),
             epoch_: AtomicU64::new(0),
             closed_: AtomicBool::new(false),
             retain_pub_: SpinningMutexOwned::new_owned(Option::Some(0)),
-            _marker_: core::marker::PhantomData,
         };
         pebb.hib_.set_retain_floor(0);
         Ok(pebb)
@@ -584,7 +569,7 @@ where
         &self.epoch_
     }
 
-    pub(crate) fn waits_ref_(&self) -> &WaitQueue<A> {
+    pub(crate) fn waits_ref_(&self) -> &WaitQueue {
         &self.waits_
     }
 
@@ -615,16 +600,15 @@ where
             *guard = Option::Some(floor);
         }
     }
-}
 
-impl<T, H, A> Pebb<T, H, A>
-where
-    T: Clone,
-    H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
-{
-    /// 完成当前正在进行的淘汰：状态 EVICTING -> EVICTED，移出页表；若无
-    /// reader 则回收页帧。
+    /// 重新扫描所有页帧并发布最近 reader 的进度提示。
+    pub(crate) fn refresh_retain_(&self) {
+        self.with_core_(|s| s.recompute_retain_floor_());
+        self.publish_retain_();
+    }
+
+    /// 完成当前正在进行的淘汰：状态 `EVICTING -> EVICTED`；若无 reader 则
+    /// 回收页帧。
     pub(crate) fn finish_eviction_(&self, handle: PageHandle<T>) {
         let mut recycle = false;
         self.with_core_(|s| {
@@ -633,11 +617,10 @@ where
             }
             match handle.try_transition_(STATE_EVICTING, STATE_EVICTED) {
                 Result::Ok(new_gate) => {
-                    s.table_remove_(handle.page_);
-                    s.recompute_retain_floor_();
                     if (new_gate & READER_MASK) == 0 {
                         recycle = true;
                     }
+                    s.recompute_retain_floor_();
                 }
                 Result::Err(_) => {
                     debug_assert!(false, "finish_eviction_ on non-evicting page");
@@ -646,12 +629,16 @@ where
         });
         if recycle {
             self.recycle_frame_(handle);
+        } else {
+            self.publish_retain_();
         }
-        self.publish_retain_();
         self.notify_all_();
     }
 
-    /// 把已确认无人访问的页帧交回空闲队列，并 drop 其中的 `T`。
+    /// 把已确认无人访问的页帧标记为可复用，并 drop 其中的 `T`。
+    ///
+    /// 页帧保留在全部页帧链表中，供后续分配复用或 `Pebb` 销毁时统一归还；
+    /// 不向分配器申请/归还小块内存。
     pub(crate) fn recycle_frame_(&self, handle: PageHandle<T>) {
         // SAFETY: 调用方只在页已 EVICTED、reader 数为 0，或整个 Pebb 正在
         // 销毁时调用。
@@ -659,7 +646,7 @@ where
             handle.drop_items_();
         }
         self.with_core_(|s| {
-            s.recycle_claim_(handle.frame_);
+            handle.header_().page_.store(FREE_PAGE_, Ordering::Release);
             s.recompute_retain_floor_();
         });
         self.publish_retain_();
@@ -683,7 +670,7 @@ unsafe impl<T, H, A> Send for Pebb<T, H, A>
 where
     T: Clone + Send + Sync,
     H: TrHibernator<T> + Send + Sync,
-    A: Allocator + Clone + Default + Send + Sync,
+    A: Allocator + Send + Sync,
 {
 }
 
@@ -691,6 +678,6 @@ unsafe impl<T, H, A> Sync for Pebb<T, H, A>
 where
     T: Clone + Send + Sync,
     H: TrHibernator<T> + Send + Sync,
-    A: Allocator + Clone + Default + Send + Sync,
+    A: Allocator + Send + Sync,
 {
 }

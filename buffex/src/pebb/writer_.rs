@@ -49,7 +49,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     shared_: S,
     _marker_: WriterMarker_<T, H, A>,
@@ -60,7 +60,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     pub(crate) fn new_(shared: S) -> Self {
         PebbWriter {
@@ -208,7 +208,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     fn drop(&mut self) {
         // writer 句柄本身不持有核心状态；它在退出时保留尾页与待淘汰状态，
@@ -237,7 +237,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
     K: TrCancellationToken,
 {
     loop {
@@ -313,7 +313,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
     K: TrCancellationToken,
 {
     loop {
@@ -376,7 +376,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
     K: TrCancellationToken,
 {
     loop {
@@ -437,7 +437,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     type SegmMut<'f>
         = PebbSegmMut<'f, S, T, H, A>
@@ -455,7 +455,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     type WriteAsync<'f>
         = PebbWriteAsync<'f, 'f, S, T, H, A>
@@ -472,7 +472,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     fn try_flush(&mut self) -> Result<(), Self::Err> {
         if self.pending_evict_().is_some() {
@@ -502,7 +502,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator + Clone + Default,
+    A: Allocator,
 {
     type FlushAsync<'f>
         = PebbFlushAsync<'f, 'f, S, T, H, A>

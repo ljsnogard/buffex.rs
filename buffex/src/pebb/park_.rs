@@ -243,11 +243,15 @@ where
             let id = this.waits_.register_(cx.waker().clone());
             this.id_ = Option::Some(id);
 
-            let child = this
-                .cancel_
-                .as_ref()
-                .expect("cancellation token must exist")
-                .child_token();
+            let child = match this.cancel_.as_ref() {
+                Option::Some(tok) => tok.child_token(),
+                Option::None => {
+                    // 构造时总会放入一个 token；若状态被破坏，按已取消处理而
+                    // 不是 panic。
+                    this.unregister_();
+                    return Poll::Ready(true);
+                }
+            };
             this.cancel_sig_ = Option::Some(child.cancellation());
 
             // 复检：登记期间可能已经发生事件或取消。

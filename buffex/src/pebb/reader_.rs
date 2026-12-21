@@ -305,8 +305,7 @@ where
     loop {
         // 先把已经离开的页释放，或把游标推进到下一页；这些操作都要求没有
         // 活着的段借用（调用发生在 read 入口，段已 drop）。
-        if state.page_ref_.is_some() {
-            let handle = state.page_ref_.expect("checked above");
+        if let Option::Some(handle) = state.page_ref_ {
             let gate = handle.gate_();
             let page_state = gate & STATE_MASK;
             if page_state == STATE_EVICTED {

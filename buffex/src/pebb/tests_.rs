@@ -41,11 +41,7 @@ type TestWriter<'a> = PebbWriter<&'a TestPebb, u8, Blackhole, Global>;
 type TestReader<'a> = PebbReader<&'a TestPebb, u8, Blackhole, Global>;
 
 fn new_test_pebb_(max_pages: usize, high_water: Option<usize>) -> TestPebb {
-    let mut cfg = PebbConfig::new(
-        PageSize::try_new(1024usize).expect("1KiB is a valid page size"),
-        max_pages,
-    )
-    .expect("valid max_pages");
+    let mut cfg = PebbConfig::new(PageSize::Z1KB, max_pages).expect("valid max_pages");
     if let Some(high) = high_water {
         cfg = cfg.with_high_water(high).expect("valid high water mark");
     }
@@ -432,7 +428,7 @@ fn allocator_only_sees_whole_pages_() {
         alloc_sizes_: allocs.clone(),
         dealloc_sizes_: deallocs.clone(),
     };
-    let cfg = PebbConfig::new(PageSize::try_new(page_size).unwrap(), 2).unwrap();
+    let cfg = PebbConfig::new(PageSize::new(page_size), 2).unwrap();
     {
         let mut pebb = Pebb::<u8, Blackhole, TestAlloc_>::new_in(cfg, Blackhole::new(), alloc)
             .expect("valid config");
@@ -524,21 +520,38 @@ unsafe impl Allocator for FailingAlloc_ {
 }
 
 /// 验证配置错误：页大小非法、页数太少、零大小元素都被拒绝。
-/// - 手段：分别构造非法 `PageSize`、非法 `PebbConfig`，并用 `()` 作为元素类型。
-/// - 判断：对应调用返回 `Err`，且错误变体匹配。
+/// - 手段：构造低于 1KiB、非 2 的幂以及（64 位下）超过 4GiB 的 `PageSize`，
+///   交给 `Pebb::new`；另构造非法页数配置，并用 `()` 作为元素类型。
+/// - 判断：`PageSize::new` 本身接受该值，`Pebb::new` 返回 `InvalidPageSize`；
+///   其它非法配置分别返回对应错误。
 ///
 /// Validate configuration errors: invalid page size, too few pages, and a
 /// zero-sized item type are rejected.
-/// - Means: construct an invalid PageSize and PebbConfig separately, and try
-///   using () as the item type.
+/// - Means: construct PageSizes below 1KiB, not a power of two, and (on 64-bit)
+///   above 4GiB, then pass them to Pebb::new; separately build an invalid
+///   PebbConfig and use () as the item type.
 /// - Criteria: each call returns Err with the expected variant.
 #[test]
 fn config_errors_() {
-    assert!(matches!(
-        PageSize::try_new(1000usize),
-        Err(super::PebbConfigError::InvalidPageSize { .. })
-    ));
-    let size = PageSize::try_new(1024usize).expect("valid page size");
+    for bytes in [0usize, 1000, 1025] {
+        let bad_cfg = PebbConfig::new(PageSize::new(bytes), 2)
+            .expect("PebbConfig defers page-size validation");
+        assert_eq!(
+            Pebb::<u8>::new(bad_cfg, Blackhole::new()).err(),
+            Some(super::PebbConfigError::InvalidPageSize { bytes })
+        );
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        let bytes = 1usize << 33;
+        let bad_cfg = PebbConfig::new(PageSize::new(bytes), 2)
+            .expect("PebbConfig defers page-size validation");
+        assert_eq!(
+            Pebb::<u8>::new(bad_cfg, Blackhole::new()).err(),
+            Some(super::PebbConfigError::InvalidPageSize { bytes })
+        );
+    }
+    let size = PageSize::Z1KB;
     assert!(matches!(
         PebbConfig::new(size, 1),
         Err(super::PebbConfigError::MaxPagesTooSmall { .. })
@@ -548,6 +561,42 @@ fn config_errors_() {
         Pebb::<()>::new(cfg, Blackhole::new()),
         Err(super::PebbConfigError::ZeroSizedItem)
     ));
+}
+
+/// 验证 `PageSize` 的预定义常量、左移/右移与两参数构造。
+/// - 手段：比较若干常量值，执行 `<<`/`>>`、`shl`/`shr` 和赋值位移，并构造一个
+///   低于 1KiB 的原始大小。
+/// - 判断：常量值正确；位移结果与对应常量相等；`PageSize::new(1000)` 本身可构造
+///   （合法性留给 Pebb 工厂判断）。
+///
+/// Verify PageSize constants, shift operations, and infallible construction.
+/// - Means: compare several constants, use <<, >>, shl, shr, and assign-shifts,
+///   and construct a raw size below 1KiB.
+/// - Criteria: constant values match; shifted values equal the corresponding
+///   constants; PageSize::new(1000) is accepted (the factory checks validity).
+#[test]
+fn page_size_consts_and_shifts_() {
+    assert_eq!(PageSize::Z1KB.bytes(), 1024);
+    assert_eq!(PageSize::Z2KB.bytes(), 2048);
+    assert_eq!(PageSize::Z1MB.bytes(), 1 << 20);
+    assert_eq!(PageSize::Z1GB.bytes(), 1 << 30);
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(PageSize::Z4GB.bytes(), 1usize << 32);
+
+    const SHIFTED: PageSize = PageSize::Z1KB.shl(2);
+    assert_eq!(SHIFTED, PageSize::Z4KB);
+    assert_eq!(PageSize::Z1KB << 2, PageSize::Z4KB);
+    assert_eq!(PageSize::Z4KB >> 2, PageSize::Z1KB);
+    assert_eq!(PageSize::Z512KB.shl(1), PageSize::Z1MB);
+    assert_eq!(PageSize::Z1MB.shr(10), PageSize::Z1KB);
+
+    let mut size = PageSize::Z1KB;
+    size <<= 1;
+    assert_eq!(size, PageSize::Z2KB);
+    size >>= 1;
+    assert_eq!(size, PageSize::Z1KB);
+
+    assert_eq!(PageSize::new(1000).bytes(), 1000);
 }
 
 /// 验证所有 reader 关闭后生产者可以通过 `TrProducerState` 观察到。
@@ -644,8 +693,7 @@ fn consumer_state_tracks_remaining_until_eof_() {
 ///   max_pages = 2 the third call would instead become Stuffed.
 #[test]
 fn allocation_failure_reports_out_of_memory_() {
-    let cfg = PebbConfig::new(PageSize::try_new(1024).expect("valid page size"), 2)
-        .expect("valid config");
+    let cfg = PebbConfig::new(PageSize::Z1KB, 2).expect("valid config");
     let mut pebb =
         Pebb::<u8, Blackhole, FailingAlloc_>::new_in(cfg, Blackhole::new(), FailingAlloc_)
             .expect("valid config");
@@ -672,8 +720,7 @@ fn allocation_failure_reports_out_of_memory_() {
 ///   showing write commits target only readers.
 #[test]
 fn write_commit_only_advances_reader_epoch_() {
-    let cfg = PebbConfig::new(PageSize::try_new(1024usize).expect("valid page size"), 4)
-        .expect("valid config");
+    let cfg = PebbConfig::new(PageSize::Z1KB, 4).expect("valid config");
     let pebb = Arc::new(Pebb::<u8>::new(cfg, Blackhole::new()).expect("valid PEBB"));
     // SAFETY: PEBB 仅由这些 Arc 共享所有者持有，不存在 weak，且只构造一个 writer。
     let (mut writer, _reader) =

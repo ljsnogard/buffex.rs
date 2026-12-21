@@ -53,7 +53,7 @@ where
 /// use abs_buff::buffer::{TrSegmMut, TrSegmView};
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let (mut writer, mut reader) = pebb.split().unwrap();
 /// {
@@ -211,7 +211,7 @@ where
 /// use abs_buff::buffer::TrSegmMut;
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let (mut writer, _reader) = pebb.split().unwrap();
 /// let mut w = writer

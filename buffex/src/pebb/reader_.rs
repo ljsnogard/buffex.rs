@@ -47,7 +47,7 @@ type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 /// ```
 /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
-/// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 4).unwrap();
+/// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let (_writer, reader) = pebb.split().unwrap();
 /// let _clone = reader.try_clone().unwrap();
@@ -126,7 +126,7 @@ where
     /// ```
     /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
-    /// let cfg = PebbConfig::new(PageSize::try_new(1024).unwrap(), 8).unwrap();
+    /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
     /// let (_writer, reader) = pebb.split().unwrap();
     /// let cloned = reader.try_clone().expect("第一份克隆应成功");

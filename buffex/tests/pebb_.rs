@@ -61,11 +61,7 @@ async fn read_all_(reader: &mut TestReader<'_>, len: usize) -> Vec<u8> {
 ///   payload, then read it back from both readers.
 /// - Criteria: both readers observe exactly the written byte sequence.
 async fn public_roundtrip_() {
-    let cfg = PebbConfig::new(
-        PageSize::try_new(1024usize).expect("valid page size"),
-        4usize,
-    )
-    .expect("valid config");
+    let cfg = PebbConfig::new(PageSize::Z1KB, 4usize).expect("valid config");
     let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).expect("valid PEBB");
     let (mut writer, mut reader) = pebb.split().expect("first reader");
     let mut cloned = reader.try_clone().expect("second reader");

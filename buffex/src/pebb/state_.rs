@@ -30,24 +30,38 @@ use super::{
     writer_::PebbWriter,
 };
 
-/// 页几何信息：分配布局、数据区偏移和单页容量。
-struct PageGeometry_ {
-    layout_: CoreLayout,
-    data_offset_: usize,
-    capacity_: usize,
+/// 页内数据区需要的对齐：同时满足页头与 `T` 的对齐要求。
+const fn page_align_<T>() -> usize {
+    let item_align = core::mem::align_of::<T>();
+    let header_align = core::mem::align_of::<PageHeader>();
+    if item_align >= header_align {
+        item_align
+    } else {
+        header_align
+    }
 }
 
-fn page_geometry_<T>(page_size: usize) -> Result<PageGeometry_, PebbConfigError> {
+/// 数据区相对页首的固定偏移；只由 `T` 与固定的 `PageHeader` 决定。
+const fn page_data_offset_<T>() -> usize {
+    let align = page_align_::<T>();
+    let header_size = core::mem::size_of::<PageHeader>();
+    (header_size + align - 1) & !(align - 1)
+}
+
+/// 校验页大小与 `T` 的组合，并返回单页可容纳的单元数。
+///
+/// 除 `page_size` 外，其余量都由 `T` 与 `PageHeader` 在编译期确定；这里只做
+/// 一次运行时校验，不额外保存几何对象。
+fn page_capacity_<T>(page_size: usize) -> Result<usize, PebbConfigError> {
     let item_size = core::mem::size_of::<T>();
     if item_size == 0 {
         return Err(PebbConfigError::ZeroSizedItem);
     }
-    let align = core::mem::align_of::<T>().max(core::mem::align_of::<PageHeader>());
+    let align = page_align_::<T>();
     if align > page_size {
         return Err(PebbConfigError::AlignmentTooLarge { align, page_size });
     }
-    let header_size = core::mem::size_of::<PageHeader>();
-    let data_offset = (header_size + align - 1) & !(align - 1);
+    let data_offset = page_data_offset_::<T>();
     if data_offset.saturating_add(item_size) > page_size {
         return Err(PebbConfigError::ItemTooLarge {
             item_size,
@@ -64,13 +78,7 @@ fn page_geometry_<T>(page_size: usize) -> Result<PageGeometry_, PebbConfigError>
     if capacity > u32::MAX as usize {
         return Err(PebbConfigError::CapacityOverflow);
     }
-    let layout_ = CoreLayout::from_size_align(page_size, align)
-        .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
-    Ok(PageGeometry_ {
-        layout_,
-        data_offset_: data_offset,
-        capacity_: capacity,
-    })
+    Ok(capacity)
 }
 
 /// 页在核心里的分类。
@@ -99,8 +107,6 @@ where
     retain_floor_: PageNo,
     alloc_: A,
     page_layout_: CoreLayout,
-    data_offset_: usize,
-    capacity_: usize,
     max_pages_: usize,
     pub(crate) high_water_: usize,
 }
@@ -111,6 +117,7 @@ where
     A: Allocator,
 {
     fn drop(&mut self) {
+        let data_offset = page_data_offset_::<T>();
         let mut cur = self.frames_head_;
         while let Option::Some(header) = cur {
             // SAFETY: `header` 指向本核心分配、在销毁前仍然存活的页帧。
@@ -121,7 +128,7 @@ where
                 (NonNull::new(next), written, header.as_ptr().cast::<u8>())
             };
             if written != 0 {
-                let data = unsafe { base.add(self.data_offset_).cast::<T>() };
+                let data = unsafe { base.add(data_offset).cast::<T>() };
                 // SAFETY: `written` 是页头发布的已初始化单元数；Pebb 销毁
                 // 期间没有读者/写者访问，每个初始化的 T 只 drop 一次。
                 unsafe {
@@ -144,7 +151,7 @@ where
     T: Clone,
     A: Allocator,
 {
-    fn new_(config: PebbConfig, geom: PageGeometry_, alloc: A) -> Self {
+    fn new_(config: PebbConfig, page_layout: CoreLayout, alloc: A) -> Self {
         CoreState {
             frames_head_: Option::None,
             frame_count_: 0,
@@ -154,9 +161,7 @@ where
             evicting_: Option::None,
             retain_floor_: 0,
             alloc_: alloc,
-            page_layout_: geom.layout_,
-            data_offset_: geom.data_offset_,
-            capacity_: geom.capacity_,
+            page_layout_: page_layout,
             max_pages_: config.max_pages_(),
             high_water_: config.high_water_(),
         }
@@ -168,7 +173,8 @@ where
 
     fn page_handle_from_header_(&self, header: NonNull<PageHeader>, page: PageNo) -> PageHandle<T> {
         let base = header.as_ptr().cast::<u8>();
-        let data = unsafe { NonNull::new_unchecked(base.add(self.data_offset_).cast::<T>()) };
+        let data =
+            unsafe { NonNull::new_unchecked(base.add(page_data_offset_::<T>()).cast::<T>()) };
         PageHandle {
             page_: page,
             header_: header,
@@ -314,7 +320,7 @@ where
     /// 选最旧的完整 `SEALED` 页并开始淘汰（状态切到 `EVICTING`）。
     ///
     /// 只淘汰写满的页：`written_` 必须等于单页容量。
-    pub(crate) fn start_eviction_(&mut self) -> Option<PageHandle<T>> {
+    pub(crate) fn start_eviction_(&mut self, capacity: usize) -> Option<PageHandle<T>> {
         let mut best: Option<(PageNo, NonNull<PageHeader>)> = Option::None;
         let mut cur = self.frames_head_;
         while let Option::Some(header) = cur {
@@ -330,7 +336,7 @@ where
             };
             if page != FREE_PAGE_
                 && (gate & STATE_MASK) == STATE_SEALED
-                && written == self.capacity_
+                && written == capacity
                 && best.is_none_or(|(old, _)| page < old)
             {
                 best = Option::Some((page, header));
@@ -456,9 +462,11 @@ where
     /// let _ = pebb;
     /// ```
     pub fn new_in(config: PebbConfig, hibernator: H, alloc: A) -> Result<Self, PebbConfigError> {
-        let geom = page_geometry_::<T>(config.page_size_().bytes())?;
-        let capacity = geom.capacity_;
-        let core = CoreState::new_(config, geom, alloc);
+        let page_size = config.page_size_().bytes();
+        let capacity = page_capacity_::<T>(page_size)?;
+        let page_layout = CoreLayout::from_size_align(page_size, page_align_::<T>())
+            .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
+        let core = CoreState::new_(config, page_layout, alloc);
         let pebb = Pebb {
             hib_: hibernator,
             capacity_: capacity,

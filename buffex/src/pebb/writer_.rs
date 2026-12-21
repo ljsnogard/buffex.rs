@@ -139,7 +139,7 @@ where
 
             if s.hot_len_() >= s.high_water_ {
                 if allow_start_evict {
-                    if let Option::Some(handle) = s.start_eviction_() {
+                    if let Option::Some(handle) = s.start_eviction_(cap) {
                         changed = true;
                         return WriteDecision_::DriveEviction(handle);
                     }

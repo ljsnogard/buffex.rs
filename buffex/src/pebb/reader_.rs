@@ -218,7 +218,7 @@ where
                 };
                 SomeOf::new_left(PebbSegmRef::new_hot_(slice, self))
             }
-            ReadDecision_::Cold { .. } | ReadDecision_::Wait => {
+            ReadDecision_::Cold { .. } | ReadDecision_::Wait(_) => {
                 SomeOf::new_right(PebbConsumerError::Drained)
             }
             ReadDecision_::Error(err) => SomeOf::new_right(err),
@@ -239,6 +239,13 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ReadWait_ {
+    Tail,
+    Evicting,
+    Future,
+}
+
 enum ReadDecision_<T, E> {
     Hot {
         handle_: PageHandle<T>,
@@ -249,7 +256,7 @@ enum ReadDecision_<T, E> {
         page_: PageNo,
         offset_: usize,
     },
-    Wait,
+    Wait(ReadWait_),
     Error(PebbConsumerError<E>),
 }
 
@@ -344,7 +351,7 @@ where
         if avail > 0 {
             let min = demand.min().unwrap_or(0);
             if page_state == STATE_WRITING && avail < min {
-                return ReadDecision_::Wait;
+                return ReadDecision_::Wait(ReadWait_::Tail);
             }
             let max = demand.max().unwrap_or(usize::MAX);
             let take = core::cmp::min(avail, max);
@@ -358,11 +365,11 @@ where
             };
         }
         if page_state == STATE_WRITING {
-            return ReadDecision_::Wait;
+            return ReadDecision_::Wait(ReadWait_::Tail);
         }
         // SEALED / EVICTING 的空剩余在上面已经推进过；走到这里只能说明
         // 状态在读取期间又变化了，交给调用方重试。
-        return ReadDecision_::Wait;
+        return ReadDecision_::Wait(ReadWait_::Tail);
     }
 
     let class = pebb.with_core_(|s| s.classify_page_(state.page_));
@@ -381,7 +388,7 @@ where
                 read_decision_inner_(pebb, state, demand)
             }
         },
-        PageClass::Evicting => ReadDecision_::Wait,
+        PageClass::Evicting => ReadDecision_::Wait(ReadWait_::Evicting),
         PageClass::Cold => ReadDecision_::Cold {
             page_: state.page_,
             offset_: state.offset_,
@@ -390,7 +397,7 @@ where
             if pebb.is_producer_closed_() {
                 ReadDecision_::Error(PebbConsumerError::Closing)
             } else {
-                ReadDecision_::Wait
+                ReadDecision_::Wait(ReadWait_::Future)
             }
         }
     }
@@ -413,7 +420,7 @@ where
         if cancel.is_cancelled() {
             return SomeOf::new_right(PebbConsumerError::Cancelled);
         }
-        let epoch = reader.shared_ref_().epoch_();
+        let epoch = reader.shared_ref_().read_epoch_();
         match reader.read_decision_(demand) {
             ReadDecision_::Hot {
                 handle_,
@@ -466,9 +473,21 @@ where
                     }
                 }
             }
-            ReadDecision_::Wait => {
+            ReadDecision_::Wait(reason) => {
                 let pebb = reader.shared_ref_();
-                let cancelled = ParkAsync::new_(pebb.epoch_ref_(), pebb.waits_ref_(), epoch)
+                let waits = match reason {
+                    ReadWait_::Tail => pebb.read_tail_waits_(),
+                    ReadWait_::Evicting => pebb.read_evict_waits_(),
+                    ReadWait_::Future => pebb.read_future_waits_(),
+                };
+                let key = match reason {
+                    ReadWait_::Tail => {
+                        let min = demand.min().unwrap_or(0).max(1) as u64;
+                        (reader.state_.offset_ as u64).saturating_add(min)
+                    }
+                    ReadWait_::Evicting | ReadWait_::Future => reader.state_.page_,
+                };
+                let cancelled = ParkAsync::new_(pebb.read_epoch_ref_(), waits, epoch, key)
                     .may_cancel_with(cancel.child_token())
                     .await;
                 if cancelled {

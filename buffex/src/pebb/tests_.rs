@@ -9,12 +9,13 @@ use core::{
     mem::MaybeUninit,
     pin::pin,
     ptr::NonNull,
-    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     task::{Context, Poll, Waker},
 };
 
 use alloc::{
     alloc::{AllocError, Allocator, Global},
+    boxed::Box,
     sync::Arc,
     vec,
     vec::Vec,
@@ -31,6 +32,7 @@ use super::{
     Blackhole, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbProducerError, PebbReader,
     PebbWriter,
     page_::{AttachError, PageHandle, PageHeader, READER_MASK, STATE_EVICTING, STATE_SEALED},
+    park_::ParkAsync,
 };
 use crate::test_support_::dual_runtime_test_;
 
@@ -356,6 +358,47 @@ async fn backpressure_wakes_after_reader_release_() {
 
 dual_runtime_test_!(backpressure_wakes_after_reader_release_);
 
+/// 验证等待未来页的 reader 会被新页分配定向唤醒。
+/// - 手段：reader 尚无任何页时 poll 一次 `read_async` 确认 Pending；随后
+///   writer 写入 1 字节触发页分配，再继续 await 同一个 read future。
+/// - 判断：future 完成并读到该字节；说明 Future 等待集合会被新页分配唤醒。
+///
+/// Verify that a reader waiting for a future page is specifically woken by page
+/// allocation.
+/// - Means: poll read_async once before any page exists and observe Pending;
+///   then let the writer write one byte to allocate a page and await the same
+///   read future.
+/// - Criteria: the future completes and yields that byte, proving the Future
+///   wait set is woken by page allocation.
+async fn future_page_reader_wakes_on_allocation_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let demand = Demand::no_more_than(1);
+    let count = {
+        let mut read_fut = pin!(reader.read_async(&demand).into_future());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(read_fut.as_mut().poll(&mut cx), Poll::Pending),
+            "reader with no produced page must wait"
+        );
+
+        write_all_(&mut writer, &[42u8][..]).await;
+
+        let some = read_fut.await;
+        let segment = some
+            .pick_left()
+            .expect("page allocation should wake reader");
+        let count = segment.least_count();
+        drop(segment);
+        count
+    };
+    assert_eq!(count, 1);
+    let got = read_exact_(&mut reader, 1).await;
+    assert_eq!(got, vec![42u8]);
+}
+
+dual_runtime_test_!(future_page_reader_wakes_on_allocation_);
+
 /// 验证 PEBB 核心以及基于 `Arc` 共享句柄的读写端满足 `Send + Sync`。
 /// - 手段：在编译期用泛型断言函数检查 `Pebb`、`PebbReader<Arc<..>>` 和
 ///   `PebbWriter<Arc<..>>`。
@@ -441,6 +484,16 @@ fn read_and_consume_(reader: &mut TestReader<'_>, limit: usize) -> usize {
     assert_eq!(moved, count, "segment should release all reported items");
     drop(segment);
     count
+}
+
+struct CountingWake_ {
+    count_: AtomicUsize,
+}
+
+impl std::task::Wake for CountingWake_ {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.count_.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn try_write_all_(writer: &mut TestWriter<'_>, data: &[u8]) {
@@ -604,6 +657,142 @@ fn allocation_failure_reports_out_of_memory_() {
             Some(PebbProducerError::OutOfMemory)
         ));
     }
+}
+
+/// 验证写端事件不会推进写端的等待代际，而读端事件会推进读端代际。
+/// - 手段：通过 `Arc` 共享句柄拆分 PEBB，记录读/写 epoch；写一个字节并提交；
+///   再次读取两个 epoch。
+/// - 判断：读 epoch 增加，写 epoch 不变；说明写提交只定向通知读端。
+///
+/// Verify that writer events advance only the reader epoch, not the writer
+/// epoch.
+/// - Means: split a PEBB behind Arc, record both epochs, write and commit one
+///   byte, then read both epochs again.
+/// - Criteria: the reader epoch increases while the writer epoch is unchanged,
+///   showing write commits target only readers.
+#[test]
+fn write_commit_only_advances_reader_epoch_() {
+    let cfg = PebbConfig::new(PageSize::try_new(1024usize).expect("valid page size"), 4)
+        .expect("valid config");
+    let pebb = Arc::new(Pebb::<u8>::new(cfg, Blackhole::new()).expect("valid PEBB"));
+    // SAFETY: PEBB 仅由这些 Arc 共享所有者持有，不存在 weak，且只构造一个 writer。
+    let (mut writer, _reader) =
+        unsafe { Pebb::split_unchecked(pebb.clone()).expect("split succeeds") };
+    let read_before = pebb.read_epoch_();
+    let write_before = pebb.write_epoch_();
+    {
+        let mut segment = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("write segment");
+        let _ = segment.move_items_from(&[1u8][..]);
+    }
+    assert!(pebb.read_epoch_() > read_before);
+    assert_eq!(pebb.write_epoch_(), write_before);
+}
+
+/// 验证尾页 waiter 的 `offset + Demand.min` 条件键会过滤过早的唤醒。
+/// - 手段：先分配一个空尾页，再以 `at_least(2)` poll 读 future 使其挂起；
+///   写入第 1 个字节后用计数 Waker 检查仍未被唤醒，写第 2 个字节后才应唤醒。
+/// - 判断：第 1 次提交后唤醒计数为 0，第 2 次提交后大于 0，且 future 能读出
+///   长度为 2 的段。
+///
+/// Verify that the tail waiter's offset + Demand.min condition key filters out
+/// premature wakes.
+/// - Means: allocate an empty tail page, park a read future with at_least(2),
+///   then write the first byte and check with a counting Waker that it has not
+///   been woken; the second byte should wake it.
+/// - Criteria: the wake count stays 0 after the first commit, becomes positive
+///   after the second, and the future yields a two-item segment.
+#[test]
+fn tail_waiter_with_higher_min_is_not_woken_early_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    {
+        let _empty = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("allocate an empty tail page");
+    }
+
+    let demand = Demand::at_least(2);
+    let mut read_fut = pin!(reader.read_async(&demand).into_future());
+    let counter = std::sync::Arc::new(CountingWake_ {
+        count_: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(read_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+    {
+        let mut segment = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("tail has one free slot");
+        let _ = segment.move_items_from(&[1u8][..]);
+    }
+    assert_eq!(
+        counter.count_.load(Ordering::SeqCst),
+        0,
+        "one byte is not enough for at_least(2)"
+    );
+
+    {
+        let mut segment = writer
+            .try_write(&Demand::no_more_than(1))
+            .pick_left()
+            .expect("tail has one free slot");
+        let _ = segment.move_items_from(&[2u8][..]);
+    }
+    assert!(
+        counter.count_.load(Ordering::SeqCst) > 0,
+        "two bytes satisfy at_least(2)"
+    );
+
+    let some = match read_fut.as_mut().poll(&mut cx) {
+        Poll::Ready(some) => some,
+        Poll::Pending => panic!("reader should have been woken"),
+    };
+    let segment = some.pick_left().expect("reader should obtain a segment");
+    assert_eq!(segment.least_count(), 2);
+    drop(segment);
+}
+
+/// 验证等待队列按条件键过滤唤醒，并能跨过固定批次上限唤醒多个节点。
+/// - 手段：构造 100 个带不同 key 的 park future，全部 poll 到挂起；先用
+///   `key < 70` 过滤唤醒，再用 `wake_all_` 唤醒剩余节点。
+/// - 判断：两次唤醒计数分别为 70 和 100；说明批次提取不会遗漏节点。
+///
+/// Verify condition-key filtering and waking more nodes than one batch.
+/// - Means: create 100 parked futures with distinct keys, wake keys < 70, then
+///   wake the rest with wake_all_.
+/// - Criteria: wake counters are 70 and 100 respectively, so batching loses no
+///   node.
+#[test]
+#[allow(clippy::type_complexity)]
+fn wait_queue_filters_by_key_across_batches_() {
+    let epoch = AtomicU64::new(0);
+    let queue = super::park_::WaitQueue::new();
+    let counter = std::sync::Arc::new(CountingWake_ {
+        count_: AtomicUsize::new(0),
+    });
+    let waker = Waker::from(counter.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut futures: Vec<core::pin::Pin<Box<dyn Future<Output = bool> + '_>>> =
+        Vec::with_capacity(100);
+    for key in 0u64..100 {
+        let future = ParkAsync::new_(&epoch, &queue, 0, key).into_future();
+        futures.push(Box::pin(future));
+    }
+    for future in &mut futures {
+        assert!(matches!(future.as_mut().poll(&mut cx), Poll::Pending));
+    }
+
+    queue.wake_where_(|key| key < 70);
+    assert_eq!(counter.count_.load(Ordering::SeqCst), 70);
+    queue.wake_all_();
+    assert_eq!(counter.count_.load(Ordering::SeqCst), 100);
+    drop(futures);
 }
 
 /// 验证页头状态字在 reader 计数满或页处于 `EVICTING` 时拒绝登记。

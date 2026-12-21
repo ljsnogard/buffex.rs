@@ -77,10 +77,13 @@ where
 
     pub(crate) fn commit_write_(&mut self, page: PageHandle<T>, amount: usize) {
         debug_assert!(amount <= self.shared_ref_().items_per_page_());
-        page.header_()
+        let written = page
+            .header_()
             .written_
-            .fetch_add(amount as u32, core::sync::atomic::Ordering::Release);
-        self.shared_ref_().notify_all_();
+            .fetch_add(amount as u32, core::sync::atomic::Ordering::Release)
+            as usize
+            + amount;
+        self.shared_ref_().notify_read_tail_commit_(written);
     }
 
     fn write_decision_(
@@ -100,7 +103,10 @@ where
         if max == 0 {
             return WriteDecision_::Error(PebbProducerError::Stuffed);
         }
-        let mut changed = false;
+        let mut retain_changed = false;
+        let mut tail_changed = false;
+        let mut future_changed = false;
+        let mut future_next_page = 0u64;
 
         let step = pebb.with_core_(|s| {
             if pebb.is_producer_closed_() {
@@ -115,7 +121,8 @@ where
                     match tail.try_transition_(STATE_WRITING, STATE_SEALED) {
                         Result::Ok(_) => {
                             s.tail_ = Option::None;
-                            changed = true;
+                            retain_changed = true;
+                            tail_changed = true;
                         }
                         Result::Err(_) => {
                             return WriteStep_::Done(WriteDecision_::Wait);
@@ -146,7 +153,7 @@ where
             if s.hot_len_() >= s.high_water_ {
                 if allow_start_evict {
                     if let Option::Some(handle) = s.start_eviction_(cap) {
-                        changed = true;
+                        retain_changed = true;
                         return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
                     }
                 } else {
@@ -156,7 +163,10 @@ where
 
             let page = s.next_page_;
             if let Option::Some(handle) = s.take_free_frame_(page) {
-                changed = true;
+                retain_changed = true;
+                tail_changed = true;
+                future_changed = true;
+                future_next_page = page.wrapping_add(1);
                 let take = core::cmp::min(cap, max);
                 if take == 0 {
                     return WriteStep_::Done(WriteDecision_::Error(PebbProducerError::Stuffed));
@@ -177,9 +187,14 @@ where
 
         match step {
             WriteStep_::Done(decision) => {
-                if changed {
+                if retain_changed {
                     pebb.publish_retain_();
-                    pebb.notify_all_();
+                }
+                if tail_changed {
+                    pebb.notify_read_tail_();
+                }
+                if future_changed {
+                    pebb.notify_read_future_(future_next_page);
                 }
                 decision
             }
@@ -188,9 +203,14 @@ where
                     Result::Ok(header) => header,
                     Result::Err(()) => {
                         pebb.with_core_(|s| s.cancel_frame_reservation_());
-                        if changed {
+                        if retain_changed {
                             pebb.publish_retain_();
-                            pebb.notify_all_();
+                        }
+                        if tail_changed {
+                            pebb.notify_read_tail_();
+                        }
+                        if future_changed {
+                            pebb.notify_read_future_(future_next_page);
                         }
                         return WriteDecision_::Error(PebbProducerError::OutOfMemory);
                     }
@@ -208,7 +228,8 @@ where
                     }
                 });
                 pebb.publish_retain_();
-                pebb.notify_all_();
+                pebb.notify_read_tail_();
+                pebb.notify_read_future_(page.wrapping_add(1));
                 decision
             }
         }
@@ -292,7 +313,7 @@ where
             return SomeOf::new_right(PebbProducerError::Cancelled);
         }
         let pebb = writer.shared_ref_();
-        let epoch = pebb.epoch_();
+        let epoch = pebb.write_epoch_();
         let cap = pebb.items_per_page_();
         match writer.write_decision_(demand, true) {
             WriteDecision_::Hot {
@@ -337,9 +358,10 @@ where
             }
             WriteDecision_::Wait => {
                 let pebb = writer.shared_ref_();
-                let cancelled = ParkAsync::new_(pebb.epoch_ref_(), pebb.waits_ref_(), epoch)
-                    .may_cancel_with(cancel.child_token())
-                    .await;
+                let cancelled =
+                    ParkAsync::new_(pebb.write_epoch_ref_(), pebb.write_waits_(), epoch, 0)
+                        .may_cancel_with(cancel.child_token())
+                        .await;
                 if cancelled {
                     return SomeOf::new_right(PebbProducerError::Cancelled);
                 }

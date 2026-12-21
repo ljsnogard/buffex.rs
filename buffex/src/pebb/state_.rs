@@ -10,8 +10,9 @@ use alloc::alloc::{Allocator, Global};
 use core::{
     alloc::Layout as CoreLayout,
     borrow::Borrow,
+    cell::UnsafeCell,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
@@ -19,7 +20,7 @@ use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 use super::{
     config_::{PebbConfig, PebbConfigError},
     error_::PebbConsumerError,
-    hib_::{Blackhole, TrHibernator},
+    hib_::{Blackhole, PageSpec, TrHibernator, TrHibernatorRead},
     page_::{
         FREE_PAGE_, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED, STATE_EVICTING,
         STATE_MASK, STATE_SEALED, STATE_WRITING, init_new_page_header_, is_hot_state_,
@@ -87,16 +88,15 @@ pub(crate) enum PageClass<T> {
     Hot(PageHandle<T>),
     /// 正在淘汰；对已登记 reader 可读，但不再接受新 reader。
     Evicting,
-    /// 已不在页帧中，只能走 hibernator 缺页路径。
+    /// 已不在页帧中，只能走 hibernator 冷页路径。
     Cold,
     /// 尚未分配（页号在当前生产端之后）。
     Future,
 }
 
-pub(crate) struct CoreState<T, A>
+pub(crate) struct CoreState<T>
 where
     T: Clone,
-    A: Allocator,
 {
     frames_head_: Option<NonNull<PageHeader>>,
     frame_count_: usize,
@@ -105,53 +105,15 @@ where
     pub(crate) tail_: Option<PageHandle<T>>,
     pub(crate) evicting_: Option<PageHandle<T>>,
     retain_floor_: PageNo,
-    alloc_: A,   // FIXME: allocator 不应该放在 spinning lock 的保护中, allocator 本身就是现成安全的
-    page_layout_: CoreLayout,   // FIXME: page_layout_ 疑似是多余的， PageHeader 规格定好，内存按指针大小对齐，不需要这个 layout
     max_pages_: usize,
     pub(crate) high_water_: usize,
 }
 
-impl<T, A> Drop for CoreState<T, A>
+impl<T> CoreState<T>
 where
     T: Clone,
-    A: Allocator,
 {
-    fn drop(&mut self) {
-        let data_offset = page_data_offset_::<T>();
-        let mut cur = self.frames_head_;
-        while let Option::Some(header) = cur {
-            // SAFETY: `header` 指向本核心分配、在销毁前仍然存活的页帧。
-            let (next, written, base) = unsafe {
-                let h = header.as_ref();
-                let next = h.all_next_.load(Ordering::Relaxed);
-                let written = h.written_.load(Ordering::Acquire) as usize;
-                (NonNull::new(next), written, header.as_ptr().cast::<u8>())
-            };
-            if written != 0 {
-                let data = unsafe { base.add(data_offset).cast::<T>() };
-                // SAFETY: `written` 是页头发布的已初始化单元数；Pebb 销毁
-                // 期间没有读者/写者访问，每个初始化的 T 只 drop 一次。
-                unsafe {
-                    core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(data, written));
-                }
-            }
-            // SAFETY: 帧由本 allocator 以 `page_layout_` 分配，且只在此处
-            // 归还一次。
-            unsafe {
-                self.alloc_
-                    .deallocate(NonNull::new_unchecked(base), self.page_layout_);
-            }
-            cur = next;
-        }
-    }
-}
-
-impl<T, A> CoreState<T, A>
-where
-    T: Clone,
-    A: Allocator,
-{
-    fn new_(config: PebbConfig, page_layout: CoreLayout, alloc: A) -> Self {
+    fn new_(config: PebbConfig) -> Self {
         CoreState {
             frames_head_: Option::None,
             frame_count_: 0,
@@ -160,8 +122,6 @@ where
             tail_: Option::None,
             evicting_: Option::None,
             retain_floor_: 0,
-            alloc_: alloc,
-            page_layout_: page_layout,
             max_pages_: config.max_pages_(),
             high_water_: config.high_water_(),
         }
@@ -201,35 +161,86 @@ where
         Option::None
     }
 
-    fn alloc_new_frame_(&mut self, page: PageNo) -> Result<NonNull<PageHeader>, ()> {
+    /// 占用一个尚未分配的页帧名额，供锁外分配内存使用。
+    pub(crate) fn reserve_new_frame_(&mut self) -> bool {
         if self.frame_count_ >= self.max_pages_ {
-            return Err(());
+            return false;
         }
-        let allocation = self.alloc_.allocate(self.page_layout_).map_err(|_| ())?;
-        let base = NonNull::new(allocation.as_ptr() as *mut u8).ok_or(())?;
-        let header = base.cast::<PageHeader>();
-        init_new_page_header_(header, page, self.frames_head_);
-        self.frames_head_ = Option::Some(header);
         self.frame_count_ += 1;
-        Ok(header)
+        true
     }
 
-    pub(crate) fn new_page_(&mut self) -> Result<PageHandle<T>, ()> {
-        let page = self.next_page_;
+    /// 撤销尚未落位的页帧名额预留。
+    pub(crate) fn cancel_frame_reservation_(&mut self) {
+        debug_assert!(self.frame_count_ > 0);
+        self.frame_count_ -= 1;
+    }
+
+    /// 把已经分配好的页帧头安装到链表，并把它设为新的尾页。
+    ///
+    /// 调用方必须先通过 [`reserve_new_frame_`](Self::reserve_new_frame_) 预留
+    /// 一个名额；本方法不会再次增加 `frame_count_`。
+    pub(crate) fn install_new_frame_(
+        &mut self,
+        page: PageNo,
+        header: NonNull<PageHeader>,
+    ) -> PageHandle<T> {
         debug_assert!(page != FREE_PAGE_);
-        let header = match self.find_free_frame_() {
-            Option::Some(header) => {
-                reset_page_header_(header, page);
-                header
-            }
-            Option::None => self.alloc_new_frame_(page)?,
-        };
+        init_new_page_header_(header, page, self.frames_head_);
+        self.frames_head_ = Option::Some(header);
+        self.finish_page_creation_(page, header)
+    }
+
+    /// 复用链表中标记为空闲的页帧作为新的尾页。
+    pub(crate) fn take_free_frame_(&mut self, page: PageNo) -> Option<PageHandle<T>> {
+        debug_assert!(page != FREE_PAGE_);
+        let header = self.find_free_frame_()?;
+        reset_page_header_(header, page);
+        Option::Some(self.finish_page_creation_(page, header))
+    }
+
+    fn finish_page_creation_(
+        &mut self,
+        page: PageNo,
+        header: NonNull<PageHeader>,
+    ) -> PageHandle<T> {
         let handle = self.page_handle_from_header_(header, page);
         self.hot_count_ += 1;
         self.next_page_ = page.wrapping_add(1);
         self.tail_ = Option::Some(handle);
         self.recompute_retain_floor_();
-        Ok(handle)
+        handle
+    }
+
+    /// 当前可供新页使用的帧槽位数：空闲帧加上尚未分配的帧名额。
+    pub(crate) fn available_frame_slots_(&self) -> usize {
+        let mut free = 0usize;
+        let mut cur = self.frames_head_;
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本核心仍然存活的页帧。
+            let (page, next) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.page_.load(Ordering::Relaxed),
+                    NonNull::new(h.all_next_.load(Ordering::Relaxed)),
+                )
+            };
+            if page == FREE_PAGE_ {
+                free += 1;
+            }
+            cur = next;
+        }
+        free.saturating_add(self.max_pages_.saturating_sub(self.frame_count_))
+    }
+
+    /// 取走全部页帧链表，供 PEBB 在自己析构时统一归还分配器。
+    pub(crate) fn take_frames_(&mut self) -> Option<NonNull<PageHeader>> {
+        let frames = self.frames_head_.take();
+        self.frame_count_ = 0;
+        self.hot_count_ = 0;
+        self.tail_ = Option::None;
+        self.evicting_ = Option::None;
+        frames
     }
 
     pub(crate) fn find_page_handle_(&self, page: PageNo) -> Option<PageHandle<T>> {
@@ -394,6 +405,9 @@ where
 /// 本类型本身不区分读写端；通过 [`split`](Self::split) 取得写端与首个读端。
 /// 更多 reader 由首个 reader 的 [`try_clone`](PebbReader::try_clone) 创建。
 ///
+/// 构造时 hibernator 总入口 `H` 会被拆成唯一写端和共享读端：写端保存在
+/// `Pebb` 内，只能通过 `PebbWriter` 访问；读端由所有 `PebbReader` 共享。
+///
 /// # Examples
 ///
 /// ```
@@ -408,16 +422,22 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    hib_: H,
-    capacity_: usize,     // FIXME: 这个 capacity 对使用者来说有什么作用？和 CoreState 里面的 max_pages_ 的关系是？
-    core_: SpinningMutexOwned<CoreState<T, A>>,
+    hib_writer_: UnsafeCell<H::Writer>,
+    hib_reader_: H::Reader,
+    /// 单页元素数；与 `CoreState::max_pages_`（页帧数量上限）不同。
+    items_per_page_: usize,
+    core_: SpinningMutexOwned<CoreState<T>>,
+    alloc_: A,
+    /// 已校验的整页分配布局；供 `A::allocate`/`deallocate` 使用。
+    page_layout_: CoreLayout,
 
     // FIXME: 若 Pebb 活在栈上， ParkFuture 所在的线程崩溃，这个 WaitQueue 还安全吗？
     // 不要重新发明 wait queue，想使用 CooperativeRwlock arena 版又不想使用 AllocatorClone 的约束，
     // 可以考虑用 &Allocator 来作为 rwlock 的 Allocator。要么直接采用 AllocatorClone 。
     waits_: WaitQueue,
-    epoch_: AtomicU64,    // FIXME: 这个 epoch 的设计用途是什么，为什么需要它？
-    closed_: AtomicBool,  // FIXME: 如何表达所有 reader 都已关闭这种情形
+    epoch_: AtomicU64, // FIXME: 这个 epoch 的设计用途是什么，为什么需要它？
+    producer_closed_: AtomicBool,
+    live_readers_: AtomicUsize,
 
     // FIXME: 为什么这里不能直接 AtomicU64, 或者放在 CoreState? 这个参数背后到底是什么算法，运行效率是哪个O(N)？
     retain_pub_: SpinningMutexOwned<Option<PageNo>>,
@@ -472,17 +492,22 @@ where
         let capacity = page_capacity_::<T>(page_size)?;
         let page_layout = CoreLayout::from_size_align(page_size, page_align_::<T>())
             .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
-        let core = CoreState::new_(config, page_layout, alloc);
-        let pebb = Pebb {
-            hib_: hibernator,
-            capacity_: capacity,
+        let (hib_writer, hib_reader) = hibernator.split(PageSpec::new(capacity));
+        let core = CoreState::new_(config);
+        let pebb: Self = Pebb {
+            hib_writer_: UnsafeCell::new(hib_writer),
+            hib_reader_: hib_reader,
+            items_per_page_: capacity,
             core_: SpinningMutexOwned::new_owned(core),
+            alloc_: alloc,
+            page_layout_: page_layout,
             waits_: WaitQueue::new(),
             epoch_: AtomicU64::new(0),
-            closed_: AtomicBool::new(false),
+            producer_closed_: AtomicBool::new(false),
+            live_readers_: AtomicUsize::new(0),
             retain_pub_: SpinningMutexOwned::new_owned(Option::Some(0)),
         };
-        pebb.hib_.set_retain_floor(0);
+        pebb.hib_reader_.set_retain_floor(0);
         Ok(pebb)
     }
 
@@ -560,7 +585,7 @@ where
     // 内部访问与通知
     // ------------------------------------------------------------------
 
-    pub(crate) fn with_core_<R>(&self, f: impl FnOnce(&mut CoreState<T, A>) -> R) -> R {
+    pub(crate) fn with_core_<R>(&self, f: impl FnOnce(&mut CoreState<T>) -> R) -> R {
         let mut session = self.core_.lock_session();
         let mut guard = match session.lock().wait() {
             Result::Ok(g) => g,
@@ -571,8 +596,27 @@ where
         f(&mut guard)
     }
 
-    pub(crate) fn hibernator_(&self) -> &H {
-        &self.hib_
+    /// 在核心锁外分配一个新的整页帧。
+    ///
+    /// 返回的页头尚未初始化、也尚未加入页帧链表；调用方必须随后在核心锁内
+    /// 调用 [`CoreState::install_new_frame_`] 安装它，或者撤销此前的帧名额
+    /// 预留。
+    pub(crate) fn alloc_page_(&self) -> Result<NonNull<PageHeader>, ()> {
+        let allocation = self.alloc_.allocate(self.page_layout_).map_err(|_| ())?;
+        let base = NonNull::new(allocation.as_ptr() as *mut u8).ok_or(())?;
+        Ok(base.cast::<PageHeader>())
+    }
+
+    pub(crate) fn hib_reader_(&self) -> &H::Reader {
+        &self.hib_reader_
+    }
+
+    /// 返回唯一的 hibernator 写端指针。
+    ///
+    /// 调用方只能在保证单写者的前提下解引用；`PebbWriter` 是唯一有权解引用
+    /// 它的公开句柄，并且所有写操作都要求 `&mut PebbWriter`。
+    pub(crate) fn hib_writer_ptr_(&self) -> *mut H::Writer {
+        self.hib_writer_.get()
     }
 
     pub(crate) fn epoch_(&self) -> u64 {
@@ -587,12 +631,83 @@ where
         &self.waits_
     }
 
-    pub(crate) fn capacity_(&self) -> usize {
-        self.capacity_
+    pub(crate) fn items_per_page_(&self) -> usize {
+        self.items_per_page_
     }
 
-    pub(crate) fn is_closed_(&self) -> bool {
-        self.closed_.load(Ordering::Acquire)
+    pub(crate) fn add_reader_(&self) {
+        self.live_readers_.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn remove_reader_(&self) {
+        let prev = self.live_readers_.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev != 0, "reader count underflow");
+    }
+
+    pub(crate) fn readers_closed_(&self) -> bool {
+        self.live_readers_.load(Ordering::Acquire) == 0
+    }
+
+    /// 返回指定 reader 游标到当前已生产末尾的剩余元素数与生产端关闭状态。
+    ///
+    /// 这是逻辑上的可读总量：已进入 hibernator 的页也计入，实际读取时仍可能
+    /// 由 hibernator 报告 `Lost`。中间页一定是满页，只有最后一页可能部分写入。
+    /// `closed` 在同一个核心锁快照内读取，避免与生产者 close 交错时误报 EOF。
+    pub(crate) fn consumer_state_snapshot_(&self, page: PageNo, offset: usize) -> (usize, bool) {
+        let cap = self.items_per_page_;
+        self.with_core_(|s| {
+            let closed = self.producer_closed_.load(Ordering::Acquire);
+            let next = s.next_page_;
+            if page >= next {
+                return (0, closed);
+            }
+            let last = next - 1;
+            let last_written = s
+                .find_page_handle_(last)
+                .map(|h| h.written_().min(cap))
+                .unwrap_or(cap);
+            let available = if page == last {
+                last_written.saturating_sub(offset)
+            } else {
+                let current = cap.saturating_sub(offset);
+                let middle_pages = usize::try_from(last - page - 1).unwrap_or(usize::MAX);
+                current
+                    .saturating_add(middle_pages.saturating_mul(cap))
+                    .saturating_add(last_written)
+            };
+            (available, closed)
+        })
+    }
+
+    /// 当前无需等待即可继续写入的容量提示（按元素计）。
+    ///
+    /// 只统计当前尾页剩余槽位，以及在不触发淘汰水位前可立即分配的整页容量；
+    /// 具体写入仍可能因淘汰、reader 钉住页帧或 hibernator 错误而等待/失败。
+    pub(crate) fn producer_free_items_(&self) -> usize {
+        let cap = self.items_per_page_;
+        self.with_core_(|s| {
+            if self.producer_closed_.load(Ordering::Acquire) || s.evicting_.is_some() {
+                return 0;
+            }
+            let tail_remaining = if let Option::Some(tail) = s.tail_ {
+                if tail.state_() == STATE_WRITING {
+                    cap.saturating_sub(tail.written_())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let new_pages = s
+                .high_water_
+                .saturating_sub(s.hot_len_())
+                .min(s.available_frame_slots_());
+            tail_remaining.saturating_add(new_pages.saturating_mul(cap))
+        })
+    }
+
+    pub(crate) fn is_producer_closed_(&self) -> bool {
+        self.producer_closed_.load(Ordering::Acquire)
     }
 
     pub(crate) fn notify_all_(&self) {
@@ -610,7 +725,7 @@ where
         };
         let floor = self.with_core_(|s| s.retain_floor_);
         if *guard != Option::Some(floor) {
-            self.hib_.set_retain_floor(floor);
+            self.hib_reader_.set_retain_floor(floor);
             *guard = Option::Some(floor);
         }
     }
@@ -672,10 +787,46 @@ where
         self.with_core_(|s| {
             let _ = s.seal_tail_();
             s.recompute_retain_floor_();
-            self.closed_.store(true, Ordering::Release);
+            self.producer_closed_.store(true, Ordering::Release);
         });
         self.publish_retain_();
         self.notify_all_();
+    }
+}
+
+impl<T, H, A> Drop for Pebb<T, H, A>
+where
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator,
+{
+    fn drop(&mut self) {
+        let data_offset = page_data_offset_::<T>();
+        let mut cur = self.with_core_(|s| s.take_frames_());
+        while let Option::Some(header) = cur {
+            // SAFETY: `header` 指向本 PEBB 分配、在销毁前仍然存活的页帧。
+            let (next, written, base) = unsafe {
+                let h = header.as_ref();
+                let next = h.all_next_.load(Ordering::Relaxed);
+                let written = h.written_.load(Ordering::Acquire) as usize;
+                (NonNull::new(next), written, header.as_ptr().cast::<u8>())
+            };
+            if written != 0 {
+                let data = unsafe { base.add(data_offset).cast::<T>() };
+                // SAFETY: `written` 是页头发布的已初始化单元数；PEBB 销毁
+                // 期间没有读者/写者访问，每个初始化的 T 只 drop 一次。
+                unsafe {
+                    core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(data, written));
+                }
+            }
+            // SAFETY: 帧由 `self.alloc_` 以 `page_layout_` 分配，且只在此处
+            // 归还一次。
+            unsafe {
+                self.alloc_
+                    .deallocate(NonNull::new_unchecked(base), self.page_layout_);
+            }
+            cur = next;
+        }
     }
 }
 
@@ -683,13 +834,19 @@ where
 unsafe impl<T, H, A> Send for Pebb<T, H, A>
 where
     T: Clone + Send + Sync,
-    H: TrHibernator<T> + Send + Sync,
+    H: TrHibernator<T>,
+    H::Writer: Send,
+    H::Reader: Send,
     A: Allocator + Send + Sync,
-{}
+{
+}
 
 unsafe impl<T, H, A> Sync for Pebb<T, H, A>
 where
     T: Clone + Send + Sync,
-    H: TrHibernator<T> + Send + Sync,
+    H: TrHibernator<T>,
+    H::Writer: Send,
+    H::Reader: Send + Sync,
     A: Allocator + Send + Sync,
-{}
+{
+}

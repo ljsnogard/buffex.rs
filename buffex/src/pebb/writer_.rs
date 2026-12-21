@@ -5,7 +5,9 @@ use core::{borrow::Borrow, marker::PhantomData, mem::MaybeUninit, slice};
 use alloc::alloc::Allocator;
 
 use abs_buff::{
-    Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite, gen_may_cancel_future,
+    Demand, TrBuffFlush, TrBuffTryFlush, TrBuffTryWrite, TrBuffWrite,
+    buffer::TrProducerState,
+    gen_may_cancel_future,
     x_deps::{abs_cancel, anylr},
 };
 use abs_cancel::{TrCancellationToken, TrMayCancel};
@@ -13,8 +15,8 @@ use anylr::SomeOf;
 
 use super::{
     error_::PebbProducerError,
-    hib_::TrHibernator,
-    page_::{PageHandle, STATE_SEALED, STATE_WRITING},
+    hib_::{TrHibernator, TrHibernatorWrite},
+    page_::{PageHandle, PageNo, STATE_SEALED, STATE_WRITING},
     park_::ParkAsync,
     segm_::PebbSegmMut,
     state_::Pebb,
@@ -74,7 +76,7 @@ where
     }
 
     pub(crate) fn commit_write_(&mut self, page: PageHandle<T>, amount: usize) {
-        debug_assert!(amount <= self.shared_ref_().capacity_());
+        debug_assert!(amount <= self.shared_ref_().items_per_page_());
         page.header_()
             .written_
             .fetch_add(amount as u32, core::sync::atomic::Ordering::Release);
@@ -87,20 +89,25 @@ where
         allow_start_evict: bool,
     ) -> WriteDecision_<T, H::Error> {
         let pebb = self.shared_ref_();
-        let cap = pebb.capacity_();
+        let cap = pebb.items_per_page_();
         if demand.is_empty() {
             return WriteDecision_::Error(PebbProducerError::Unsatisfiable);
         }
         if demand.min().unwrap_or(0) > cap {
             return WriteDecision_::Error(PebbProducerError::Unsatisfiable);
         }
+        let max = demand.max().unwrap_or(usize::MAX);
+        if max == 0 {
+            return WriteDecision_::Error(PebbProducerError::Stuffed);
+        }
         let mut changed = false;
-        let decision = pebb.with_core_(|s| {
-            if pebb.is_closed_() {
-                return WriteDecision_::Error(PebbProducerError::Closing);
+
+        let step = pebb.with_core_(|s| {
+            if pebb.is_producer_closed_() {
+                return WriteStep_::Done(WriteDecision_::Error(PebbProducerError::Closing));
             }
             if let Option::Some(handle) = s.evicting_ {
-                return WriteDecision_::DriveEviction(handle);
+                return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
             }
 
             if let Option::Some(tail) = s.tail_ {
@@ -111,7 +118,7 @@ where
                             changed = true;
                         }
                         Result::Err(_) => {
-                            return WriteDecision_::Wait;
+                            return WriteStep_::Done(WriteDecision_::Wait);
                         }
                     }
                 } else if tail.state_() != STATE_WRITING {
@@ -123,35 +130,73 @@ where
                 let written = tail.written_();
                 if written < cap {
                     let avail = cap - written;
-                    let max = demand.max().unwrap_or(usize::MAX);
                     let take = core::cmp::min(avail, max);
                     if take == 0 {
-                        return WriteDecision_::Error(PebbProducerError::Stuffed);
+                        return WriteStep_::Done(WriteDecision_::Error(PebbProducerError::Stuffed));
                     }
-                    return WriteDecision_::Hot {
+                    return WriteStep_::Done(WriteDecision_::Hot {
                         handle_: tail,
                         start_: written,
                         take_: take,
-                    };
+                    });
                 }
-                return WriteDecision_::Wait;
+                return WriteStep_::Done(WriteDecision_::Wait);
             }
 
             if s.hot_len_() >= s.high_water_ {
                 if allow_start_evict {
                     if let Option::Some(handle) = s.start_eviction_(cap) {
                         changed = true;
-                        return WriteDecision_::DriveEviction(handle);
+                        return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
                     }
                 } else {
-                    return WriteDecision_::Wait;
+                    return WriteStep_::Done(WriteDecision_::Wait);
                 }
             }
 
-            match s.new_page_() {
-                Result::Ok(handle) => {
-                    changed = true;
-                    let max = demand.max().unwrap_or(usize::MAX);
+            let page = s.next_page_;
+            if let Option::Some(handle) = s.take_free_frame_(page) {
+                changed = true;
+                let take = core::cmp::min(cap, max);
+                if take == 0 {
+                    return WriteStep_::Done(WriteDecision_::Error(PebbProducerError::Stuffed));
+                }
+                return WriteStep_::Done(WriteDecision_::Hot {
+                    handle_: handle,
+                    start_: 0,
+                    take_: take,
+                });
+            }
+
+            if s.reserve_new_frame_() {
+                return WriteStep_::NeedPage { page_: page };
+            }
+
+            WriteStep_::Done(WriteDecision_::Wait)
+        });
+
+        match step {
+            WriteStep_::Done(decision) => {
+                if changed {
+                    pebb.publish_retain_();
+                    pebb.notify_all_();
+                }
+                decision
+            }
+            WriteStep_::NeedPage { page_: page } => {
+                let header = match pebb.alloc_page_() {
+                    Result::Ok(header) => header,
+                    Result::Err(()) => {
+                        pebb.with_core_(|s| s.cancel_frame_reservation_());
+                        if changed {
+                            pebb.publish_retain_();
+                            pebb.notify_all_();
+                        }
+                        return WriteDecision_::Error(PebbProducerError::OutOfMemory);
+                    }
+                };
+                let decision = pebb.with_core_(|s| {
+                    let handle = s.install_new_frame_(page, header);
                     let take = core::cmp::min(cap, max);
                     if take == 0 {
                         return WriteDecision_::Error(PebbProducerError::Stuffed);
@@ -161,15 +206,12 @@ where
                         start_: 0,
                         take_: take,
                     }
-                }
-                Result::Err(()) => WriteDecision_::Wait,
+                });
+                pebb.publish_retain_();
+                pebb.notify_all_();
+                decision
             }
-        });
-        if changed {
-            pebb.publish_retain_();
-            pebb.notify_all_();
         }
-        decision
     }
 
     fn try_write_<'f>(
@@ -216,6 +258,11 @@ where
     }
 }
 
+enum WriteStep_<T, E> {
+    Done(WriteDecision_<T, E>),
+    NeedPage { page_: PageNo },
+}
+
 enum WriteDecision_<T, E> {
     Hot {
         handle_: PageHandle<T>,
@@ -246,7 +293,7 @@ where
         }
         let pebb = writer.shared_ref_();
         let epoch = pebb.epoch_();
-        let cap = pebb.capacity_();
+        let cap = pebb.items_per_page_();
         match writer.write_decision_(demand, true) {
             WriteDecision_::Hot {
                 handle_,
@@ -266,8 +313,10 @@ where
                 let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
                 let out = {
                     let pebb = writer.shared_ref_();
-                    pebb.hibernator_()
-                        .write_page_async(handle.page_, data)
+                    // SAFETY: `PebbWriter` 是唯一写者句柄，当前方法持有
+                    // `&mut self`，没有其它路径访问 hibernator 写端。
+                    let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+                    hib.write_page_async(handle.page_, data)
                         .may_cancel_with(cancel.child_token())
                         .await
                 };
@@ -323,12 +372,13 @@ where
         let Some(handle) = writer.pending_evict_() else {
             break;
         };
-        let cap = writer.shared_ref_().capacity_();
+        let cap = writer.shared_ref_().items_per_page_();
         let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
         let out = {
             let pebb = writer.shared_ref_();
-            pebb.hibernator_()
-                .write_page_async(handle.page_, data)
+            // SAFETY: 同 `pebb_write_async`，写端由唯一 writer 句柄独占。
+            let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+            hib.write_page_async(handle.page_, data)
                 .may_cancel_with(cancel.child_token())
                 .await
         };
@@ -349,8 +399,9 @@ where
     }
     let out = {
         let pebb = writer.shared_ref_();
-        pebb.hibernator_()
-            .flush_async()
+        // SAFETY: 写端由唯一 writer 句柄独占。
+        let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+        hib.flush_async()
             .may_cancel_with(cancel.child_token())
             .await
     };
@@ -386,12 +437,13 @@ where
         let Some(handle) = writer.pending_evict_() else {
             break;
         };
-        let cap = writer.shared_ref_().capacity_();
+        let cap = writer.shared_ref_().items_per_page_();
         let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
         let out = {
             let pebb = writer.shared_ref_();
-            pebb.hibernator_()
-                .write_page_async(handle.page_, data)
+            // SAFETY: 同 `pebb_write_async`，写端由唯一 writer 句柄独占。
+            let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+            hib.write_page_async(handle.page_, data)
                 .may_cancel_with(cancel.child_token())
                 .await
         };
@@ -412,8 +464,9 @@ where
     }
     let out = {
         let pebb = writer.shared_ref_();
-        pebb.hibernator_()
-            .close_async()
+        // SAFETY: 写端由唯一 writer 句柄独占。
+        let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+        hib.close_async()
             .may_cancel_with(cancel.child_token())
             .await
     };
@@ -467,6 +520,20 @@ where
     }
 }
 
+impl<S, T, H, A> TrProducerState for PebbWriter<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator,
+{
+    /// 返回当前无需等待即可继续写入的容量提示，以及是否所有 reader 已关闭。
+    fn producer_state(&self) -> Option<(usize, bool)> {
+        let pebb = self.shared_ref_();
+        Option::Some((pebb.producer_free_items_(), pebb.readers_closed_()))
+    }
+}
+
 impl<S, T, H, A> TrBuffTryFlush<T> for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
@@ -478,20 +545,20 @@ where
         if self.pending_evict_().is_some() {
             return Result::Err(PebbProducerError::Stuffed);
         }
-        self.shared_ref_()
-            .hibernator_()
-            .try_flush()
-            .map_err(PebbProducerError::Hibernator)
+        let pebb = self.shared_ref_();
+        // SAFETY: `try_flush` 接收 `&mut self`，写端由唯一 writer 句柄独占。
+        let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+        hib.try_flush().map_err(PebbProducerError::Hibernator)
     }
 
     fn close(&mut self) -> Result<(), Self::Err> {
         if self.pending_evict_().is_some() {
             return Result::Err(PebbProducerError::Stuffed);
         }
-        self.shared_ref_()
-            .hibernator_()
-            .close()
-            .map_err(PebbProducerError::Hibernator)?;
+        let pebb = self.shared_ref_();
+        // SAFETY: `close` 接收 `&mut self`，写端由唯一 writer 句柄独占。
+        let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+        hib.close().map_err(PebbProducerError::Hibernator)?;
         self.shared_ref_().close_producer_sync_();
         Result::Ok(())
     }

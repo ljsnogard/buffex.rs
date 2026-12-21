@@ -26,7 +26,7 @@ use super::page_::PageNo;
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PebbConsumerError<E = Infallible> {
-    /// 当前没有可读数据（或同步 `try_read` 需要走异步缺页路径）。
+    /// 当前没有可读数据（或同步 `try_read` 需要走异步冷页路径）。
     Drained,
     /// 生产端已关闭且没有更多数据。
     Closing,

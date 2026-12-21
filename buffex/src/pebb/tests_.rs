@@ -23,8 +23,8 @@ use alloc::{
 use std::sync::Mutex;
 
 use abs_buff::{
-    Demand, TrBuffFlush, TrBuffRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+    Demand, TrBuffFlush, TrBuffRead, TrBuffTryFlush, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
+    buffer::{TrConsumerState, TrProducerState, TrSegmMut, TrSegmRef, TrSegmView},
 };
 
 use super::{
@@ -137,7 +137,7 @@ dual_runtime_test_!(hot_write_read_and_clone_);
 ///   index capacity.
 async fn short_read_at_page_tail_() {
     let mut pebb = new_test_pebb_(4, Some(2));
-    let capacity = pebb.capacity_();
+    let capacity = pebb.items_per_page_();
     let (mut writer, mut reader) = pebb.split().expect("first reader");
     let data: Vec<u8> = (0..=capacity).map(|x| x as u8).collect();
     write_all_(&mut writer, &data).await;
@@ -168,7 +168,7 @@ dual_runtime_test_!(short_read_at_page_tail_);
 ///   observes the complete payload.
 async fn short_write_at_page_tail_() {
     let mut pebb = new_test_pebb_(4, Some(2));
-    let capacity = pebb.capacity_();
+    let capacity = pebb.items_per_page_();
     let (mut writer, mut reader) = pebb.split().expect("first reader");
     let data: Vec<u8> = (0..capacity).map(|x| x as u8).collect();
     write_all_(&mut writer, &data[..capacity - 1]).await;
@@ -204,7 +204,7 @@ dual_runtime_test_!(short_write_at_page_tail_);
 ///   return the payload suffix starting at page one.
 async fn lost_after_eviction_() {
     let mut pebb = new_test_pebb_(4, Some(2));
-    let capacity = pebb.capacity_();
+    let capacity = pebb.items_per_page_();
     let (mut writer, mut reader) = pebb.split().expect("first reader");
     let data: Vec<u8> = (0..(2 * capacity + 1)).map(|x| (x % 251) as u8).collect();
     write_all_(&mut writer, &data).await;
@@ -277,7 +277,7 @@ dual_runtime_test_!(flush_and_close_);
 ///   eventually succeeds and its data is observable.
 async fn try_write_reports_stuffed_when_eviction_needed_() {
     let mut pebb = new_test_pebb_(2, Some(1));
-    let capacity = pebb.capacity_();
+    let capacity = pebb.items_per_page_();
     let (mut writer, mut reader) = pebb.split().expect("first reader");
 
     // 让 reader 先登记在第 0 页，避免它被立刻回收。
@@ -315,7 +315,7 @@ dual_runtime_test_!(try_write_reports_stuffed_when_eviction_needed_);
 ///   future completes with a one-slot write segment.
 async fn backpressure_wakes_after_reader_release_() {
     let mut pebb = new_test_pebb_(2, Some(1));
-    let capacity = pebb.capacity_();
+    let capacity = pebb.items_per_page_();
     let (mut writer, mut r0) = pebb.split().expect("first reader");
     let mut r1 = r0.try_clone().expect("second reader");
 
@@ -342,7 +342,7 @@ async fn backpressure_wakes_after_reader_release_() {
     let first = write_fut.as_mut().poll(&mut cx);
     assert!(matches!(first, Poll::Pending), "producer should park");
 
-    // 释放第 0 页的页帧：r0 的缺页登记计数归零后触发回收与唤醒。
+    // 释放第 0 页的页帧：r0 的冷页登记计数归零后触发回收与唤醒。
     drop(r0);
 
     let some = write_fut.await;
@@ -428,6 +428,48 @@ unsafe impl Allocator for TestAlloc_ {
     }
 }
 
+fn read_and_consume_(reader: &mut TestReader<'_>, limit: usize) -> usize {
+    let mut segment = reader
+        .try_read(&Demand::no_more_than(limit))
+        .pick_left()
+        .expect("try_read should find a readable segment");
+    let count = segment.least_count();
+    assert!(count > 0, "a readable segment must not be empty");
+    let mut staging = Vec::with_capacity(count);
+    staging.resize_with(count, MaybeUninit::<u8>::uninit);
+    let moved = segment.move_items_to(&mut staging[..]);
+    assert_eq!(moved, count, "segment should release all reported items");
+    drop(segment);
+    count
+}
+
+fn try_write_all_(writer: &mut TestWriter<'_>, data: &[u8]) {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let demand = Demand::no_more_than(data.len() - offset);
+        let mut segm = writer
+            .try_write(&demand)
+            .pick_left()
+            .expect("try_write should find a writable segment");
+        let moved = segm.move_items_from(&data[offset..]);
+        assert!(moved > 0, "a writable segment must make progress");
+        offset += moved;
+        drop(segm);
+    }
+}
+
+struct FailingAlloc_;
+
+unsafe impl Allocator for FailingAlloc_ {
+    fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        Result::Err(AllocError)
+    }
+
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
+        debug_assert!(false, "no allocation should have succeeded");
+    }
+}
+
 /// 验证配置错误：页大小非法、页数太少、零大小元素都被拒绝。
 /// - 手段：分别构造非法 `PageSize`、非法 `PebbConfig`，并用 `()` 作为元素类型。
 /// - 判断：对应调用返回 `Err`，且错误变体匹配。
@@ -453,6 +495,115 @@ fn config_errors_() {
         Pebb::<()>::new(cfg, Blackhole::new()),
         Err(super::PebbConfigError::ZeroSizedItem)
     ));
+}
+
+/// 验证所有 reader 关闭后生产者可以通过 `TrProducerState` 观察到。
+/// - 手段：拆分 PEBB，克隆一个 reader 后依次 drop 原 reader 与克隆；每次查询
+///   `PebbWriter::producer_state` 的第二个返回值。
+/// - 判断：仍有 reader 时闭包标志为 false，全部 drop 后变为 true。
+///
+/// Verify that the producer can observe all readers closed through
+/// TrProducerState.
+/// - Means: split a PEBB, clone a reader, then drop the original and the clone
+///   one by one, querying the second value of PebbWriter::producer_state.
+/// - Criteria: the flag is false while a reader lives and becomes true after all
+///   readers are dropped.
+#[test]
+fn producer_observes_all_readers_closed_() {
+    let mut pebb = new_test_pebb_(4, None);
+    let (writer, reader) = pebb.split().expect("split succeeds");
+    assert!(
+        !writer.producer_state().expect("state").1,
+        "original reader is alive"
+    );
+    let clone = reader.try_clone().expect("clone succeeds");
+    assert!(
+        !writer.producer_state().expect("state").1,
+        "cloned reader is alive"
+    );
+    drop(reader);
+    assert!(
+        !writer.producer_state().expect("state").1,
+        "clone is still alive"
+    );
+    drop(clone);
+    assert!(
+        writer.producer_state().expect("state").1,
+        "all readers are closed"
+    );
+}
+
+/// 验证 `TrConsumerState` 的剩余量与生产端关闭标志随读写推进正确变化。
+/// - 手段：写入一页多三字节，读取前 7 字节后关闭生产端，再分批读完剩余数据。
+/// - 判断：关闭前剩余量等于写入总量，关闭后标志为 true，读完后为 `(0, true)`；
+///   关闭后生产者可写容量为 0。
+///
+/// Verify how TrConsumerState's remaining count and producer-closed flag evolve.
+/// - Means: write one page plus three bytes, read the first seven bytes, close
+///   the producer, then drain the rest in chunks.
+/// - Criteria: remaining equals the total before close; the closed flag becomes
+///   true after close; the final state is (0, true); the producer reports zero
+///   writable capacity after close.
+#[test]
+fn consumer_state_tracks_remaining_until_eof_() {
+    let mut pebb = new_test_pebb_(8, Some(6));
+    let cap = pebb.items_per_page_();
+    let (mut writer, mut reader) = pebb.split().expect("split succeeds");
+    let total = cap + 3;
+    let data = vec![0u8; total];
+    try_write_all_(&mut writer, &data);
+
+    assert_eq!(reader.consumer_state(), Some((total, false)));
+    let first = read_and_consume_(&mut reader, 7);
+    assert_eq!(first, 7);
+    assert_eq!(reader.consumer_state(), Some((total - first, false)));
+
+    TrBuffTryFlush::close(&mut writer).expect("close succeeds");
+    assert_eq!(
+        writer.producer_state().map(|(free, _)| free),
+        Some(0),
+        "closed producer has no writable items"
+    );
+    assert_eq!(
+        reader.consumer_state(),
+        Some((total - first, true)),
+        "producer closed while data remains"
+    );
+
+    let mut left = total - first;
+    while left > 0 {
+        let count = read_and_consume_(&mut reader, left);
+        left -= count;
+    }
+    assert_eq!(reader.consumer_state(), Some((0, true)));
+}
+
+/// 验证页分配失败会返回 `OutOfMemory`，且预留的页帧名额会回滚。
+/// - 手段：使用总是失败的分配器连续三次调用 `try_write`，每次都需要申请新页。
+/// - 判断：三次均返回 `OutOfMemory`；若名额未回滚，`max_pages = 2` 时第三次会
+///   变成无可用名额的 `Stuffed`。
+///
+/// Verify that allocation failure reports OutOfMemory and rolls back the frame
+/// reservation.
+/// - Means: call try_write three times with an always-failing allocator, each
+///   needing a new page.
+/// - Criteria: every call returns OutOfMemory; if the reservation leaked, with
+///   max_pages = 2 the third call would instead become Stuffed.
+#[test]
+fn allocation_failure_reports_out_of_memory_() {
+    let cfg = PebbConfig::new(PageSize::try_new(1024).expect("valid page size"), 2)
+        .expect("valid config");
+    let mut pebb =
+        Pebb::<u8, Blackhole, FailingAlloc_>::new_in(cfg, Blackhole::new(), FailingAlloc_)
+            .expect("valid config");
+    let (mut writer, _reader) = pebb.split().expect("split succeeds");
+    for _ in 0..3 {
+        let some = writer.try_write(&Demand::no_more_than(1));
+        assert!(matches!(
+            some.pick_right(),
+            Some(PebbProducerError::OutOfMemory)
+        ));
+    }
 }
 
 /// 验证页头状态字在 reader 计数满或页处于 `EVICTING` 时拒绝登记。

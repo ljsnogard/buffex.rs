@@ -1,11 +1,13 @@
-//! PEBB reader：独立页游标、try_clone、hot/缺页读取与 `TrBuffRead` 实现。
+//! PEBB reader：独立页游标、try_clone、hot/冷页读取与 `TrBuffRead` 实现。
 
 use core::{borrow::Borrow, marker::PhantomData};
 
 use alloc::alloc::Allocator;
 
 use abs_buff::{
-    Demand, TrBuffRead, TrBuffTryRead, gen_may_cancel_future,
+    Demand, TrBuffRead, TrBuffTryRead,
+    buffer::TrConsumerState,
+    gen_may_cancel_future,
     x_deps::{abs_cancel, anylr},
 };
 use abs_cancel::{TrCancellationToken, TrMayCancel};
@@ -13,7 +15,7 @@ use anylr::{SomeOf, some_of::SomeLR};
 
 use super::{
     error_::PebbConsumerError,
-    hib_::TrHibernator,
+    hib_::{TrHibernator, TrHibernatorRead},
     page_::{
         AttachError, PageHandle, PageNo, READER_MASK, STATE_EVICTED, STATE_EVICTING, STATE_MASK,
         STATE_SEALED, STATE_WRITING,
@@ -36,7 +38,7 @@ type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 /// PEBB 读端。
 ///
 /// 每个 reader 独立维护当前页与页内偏移；reader 从最旧 hot page 开始读。
-/// 当前页被淘汰后，reader 在缺页时转向 hibernator；黑洞 hibernator 会把
+/// 当前页被淘汰后，reader 在冷页时转向 hibernator；黑洞 hibernator 会把
 /// 游标直接推进到仍可读的页首并返回一次
 /// [`PebbConsumerError::Lost`]。
 ///
@@ -99,6 +101,7 @@ where
         if page_ref.is_some() {
             pebb.publish_retain_();
         }
+        pebb.add_reader_();
         Ok(PebbReader {
             shared_: shared,
             state_: ReaderState_ {
@@ -116,7 +119,7 @@ where
     /// 登记会占用页头 30 位 reader 计数；达到上限时返回
     /// [`PebbConsumerError::TooManyReaders`]。如果原 reader 当前页是
     /// `EVICTING`/`EVICTED`（不再是 hot page），克隆仍成功，但新 reader 不会
-    /// 登记到该页，首次读取时会走缺页路径。
+    /// 登记到该页，首次读取时会走冷页路径。
     ///
     /// # Examples
     ///
@@ -153,6 +156,7 @@ where
         if page_ref.is_some() {
             pebb.publish_retain_();
         }
+        pebb.add_reader_();
         Ok(PebbReader {
             shared_: self.shared_.clone(),
             state_: ReaderState_ {
@@ -169,7 +173,7 @@ where
     }
 
     pub(crate) fn commit_read_(&mut self, amount: usize) {
-        debug_assert!(self.state_.offset_ + amount <= self.shared_ref_().capacity_());
+        debug_assert!(self.state_.offset_ + amount <= self.shared_ref_().items_per_page_());
         self.state_.offset_ += amount;
     }
 
@@ -231,6 +235,7 @@ where
 {
     fn drop(&mut self) {
         self.release_page_ref_();
+        self.shared_ref_().remove_reader_();
     }
 }
 
@@ -274,7 +279,7 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    let cap = pebb.capacity_();
+    let cap = pebb.items_per_page_();
     if demand.is_empty() {
         return ReadDecision_::Error(PebbConsumerError::Drained);
     }
@@ -302,7 +307,7 @@ where
                     state.offset_ = 0;
                     continue;
                 }
-                // 已淘汰但仍保留页帧的页：继续保留 reader 登记，异步缺页
+                // 已淘汰但仍保留页帧的页：继续保留 reader 登记，异步冷页
                 // 读取该页；读完后再释放登记并前进。
                 break;
             }
@@ -328,7 +333,7 @@ where
         let page_state = gate & STATE_MASK;
         if page_state == STATE_EVICTED {
             // 页已交给 hibernator；保留页登记作为 reader 进度锚点，直到本页
-            // 读完（offset 达到 written）再从缺页路径取下一段。
+            // 读完（offset 达到 written）再从冷页路径取下一段。
             return ReadDecision_::Cold {
                 page_: state.page_,
                 offset_: state.offset_,
@@ -382,7 +387,7 @@ where
             offset_: state.offset_,
         },
         PageClass::Future => {
-            if pebb.is_closed_() {
+            if pebb.is_producer_closed_() {
                 ReadDecision_::Error(PebbConsumerError::Closing)
             } else {
                 ReadDecision_::Wait
@@ -424,8 +429,8 @@ where
             ReadDecision_::Cold { page_, offset_ } => {
                 let out = {
                     let pebb = reader.shared_ref_();
-                    pebb.hibernator_()
-                        .fault_page_async(page_, offset_, demand)
+                    pebb.hib_reader_()
+                        .read_page_async(page_, offset_, demand)
                         .may_cancel_with(cancel.child_token())
                         .await
                 };
@@ -439,7 +444,7 @@ where
                 match outcome {
                     Ok(page_data) => {
                         let pebb = reader.shared_ref_();
-                        let cap = pebb.capacity_();
+                        let cap = pebb.items_per_page_();
                         let remaining = cap.saturating_sub(offset_);
                         let max = demand.max().unwrap_or(usize::MAX);
                         let take = core::cmp::min(
@@ -477,6 +482,20 @@ where
     }
 }
 
+impl<S, T, H, A> TrConsumerState for PebbReader<S, T, H, A>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator,
+{
+    /// 返回从当前 reader 游标到已生产末尾的逻辑剩余元素数，以及生产端是否关闭。
+    fn consumer_state(&self) -> Option<(usize, bool)> {
+        let pebb = self.shared_ref_();
+        Option::Some(pebb.consumer_state_snapshot_(self.state_.page_, self.state_.offset_))
+    }
+}
+
 impl<S, T, H, A> TrBuffTryRead<T> for PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
@@ -484,7 +503,10 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SegmRef<'f> = PebbSegmRef<'f, S, T, H, A> where Self: 'f;
+    type SegmRef<'f>
+        = PebbSegmRef<'f, S, T, H, A>
+    where
+        Self: 'f;
 
     type Err = PebbConsumerError<H::Error>;
 
@@ -500,7 +522,10 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type ReadAsync<'f> = PebbReadAsync<'f, 'f, S, T, H, A> where Self: 'f;
+    type ReadAsync<'f>
+        = PebbReadAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
 
     fn read_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::ReadAsync<'f> {
         PebbReadAsync::new(self, demand)

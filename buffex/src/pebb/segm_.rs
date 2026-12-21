@@ -1,7 +1,7 @@
 //! PEBB 的读写段类型。
 //!
 //! 读段需要同时表达两种数据来源：hot page 的借用切片，以及从 hibernator
-//! 缺页回来、由 reader 持有的页数据。写段总是写当前尾页的未初始化槽位。
+//! 冷页回来、由 reader 持有的页数据。写段总是写当前尾页的未初始化槽位。
 //!
 //! 与 [`Ring`](crate::ring) 的段一样，父段在 drop 时把已消费量提交给
 //! reader/writer；`first_segm_*` / `take_segm_*` 产生的子段只更新父段的
@@ -17,11 +17,7 @@ use abs_buff::{
 };
 
 use super::{
-    hib_::TrHibernator,
-    page_::PageHandle,
-    reader_::PebbReader,
-    state_::Pebb,
-    writer_::PebbWriter,
+    hib_::TrHibernator, page_::PageHandle, reader_::PebbReader, state_::Pebb, writer_::PebbWriter,
 };
 
 fn non_empty_slice<T>(s: &&[T]) -> bool {
@@ -48,7 +44,7 @@ where
     }
 }
 
-/// PEBB 读段：hot 页切片或 hibernator 缺页返回的页数据。
+/// PEBB 读段：hot 页切片或 hibernator 冷页返回的页数据。
 ///
 /// # Examples
 ///
@@ -142,11 +138,8 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SlicesIter<'f> =
-        core::iter::Filter<
-            core::array::IntoIter<&'f [T], 1>,
-            fn(&&'f [T]) -> bool,
-        >
+    type SlicesIter<'f>
+        = core::iter::Filter<core::array::IntoIter<&'f [T], 1>, fn(&&'f [T]) -> bool>
     where
         Self: 'f,
         T: 'f;
@@ -174,9 +167,13 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
+    type Reclaim<'f>
+        = SegmReclaim<'f>
+    where
+        Self: 'f;
 
-    type TakeSegmRef<'f> = Option<SegmRef<'f, T, SegmReclaim<'f>>>
+    type TakeSegmRef<'f>
+        = Option<SegmRef<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
@@ -232,7 +229,9 @@ where
 {
     src_: &'a mut [MaybeUninit<T>],
     offset_: usize,
-    page_: PageHandle<T>,  // FIXME: 应考虑让 PageHandle<T> 只由 PebbWriter 持有，避免多个别名同时持有(因多个 PebbSegmMut 可共存)
+    // PageHandle 只是页定位器，不是页内存所有权；单 writer 由 PebbWriter 的
+    // `&mut self` 借用和 `split`/`split_unchecked` 约定保证。
+    page_: PageHandle<T>,
     writer_: &'a mut PebbWriter<S, T, H, A>,
     _marker_: core::marker::PhantomData<&'a ()>,
 }
@@ -282,11 +281,11 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SlicesIter<'f> =
-        core::iter::Filter<
-            core::array::IntoIter<&'f [MaybeUninit<T>], 1>,
-            fn(&&'f [MaybeUninit<T>]) -> bool,
-        >
+    type SlicesIter<'f>
+        = core::iter::Filter<
+        core::array::IntoIter<&'f [MaybeUninit<T>], 1>,
+        fn(&&'f [MaybeUninit<T>]) -> bool,
+    >
     where
         Self: 'f,
         T: 'f;
@@ -314,9 +313,13 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
+    type Reclaim<'f>
+        = SegmReclaim<'f>
+    where
+        Self: 'f;
 
-    type TakeSegmMut<'f> = Option<SegmMut<'f, T, SegmReclaim<'f>>>
+    type TakeSegmMut<'f>
+        = Option<SegmMut<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;

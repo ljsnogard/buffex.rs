@@ -50,7 +50,7 @@ pub(crate) const STATE_WRITING: u32 = 0;
 pub(crate) const STATE_SEALED: u32 = 1u32 << READER_BITS;
 /// 页正在写入 hibernator，仍可读但不再接受新 reader。
 pub(crate) const STATE_EVICTING: u32 = 2u32 << READER_BITS;
-/// 页已完全交给 hibernator，只能通过缺页路径读取。
+/// 页已完全交给 hibernator，只能通过冷页路径读取。
 pub(crate) const STATE_EVICTED: u32 = 3u32 << READER_BITS;
 
 /// 页头：位于每页首地址。

@@ -26,14 +26,17 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use abs_buff::{
-    Demand,
-    x_deps::{abs_cancel, anylr},
-};
+use abs_buff::{Demand, x_deps::{abs_cancel, anylr}};
 use abs_cancel::TrMayCancel;
 use anylr::SomeOf;
 
 use super::{error_::PebbConsumerError, page_::PageNo};
+
+// FIXME: 这个设计里面隐含了如下条件：
+// 1. Hibernator 和 PEBB 共同使用相同的 Page 大小约定，但是这个约定没有通过 API 表达出来
+//    Hibernator 的写在硬盘上的实际页大小几乎可以确定必然与 PEBB 不一样，如果不表达清楚容易出错。
+// 2. Hibernator 也是一个单生产者多消费者的设计，但是现在把缺页和写页写在同一个 trait 中，并且全是 &self 。
+//    无法约束实现者是单生产者设计。
 
 /// 同构的 hibernator 接口（初版，页级缺页模型）。
 ///
@@ -201,8 +204,7 @@ impl<T: Clone> TrHibernator<T> for Blackhole {
     type Error = Infallible;
     type Page = [T; 0];
 
-    type WritePageAsync<'f>
-        = future::Ready<Result<(), Self::Error>>
+    type WritePageAsync<'f> = future::Ready<Result<(), Self::Error>>
     where
         Self: 'f,
         T: 'f;
@@ -217,8 +219,7 @@ impl<T: Clone> TrHibernator<T> for Blackhole {
         future::ready(Result::Ok(()))
     }
 
-    type FaultAsync<'f>
-        = future::Ready<SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
+    type FaultAsync<'f> = future::Ready<SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
     where
         Self: 'f,
         T: 'f;

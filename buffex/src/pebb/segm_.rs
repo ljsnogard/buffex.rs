@@ -17,7 +17,11 @@ use abs_buff::{
 };
 
 use super::{
-    hib_::TrHibernator, page_::PageHandle, reader_::PebbReader, state_::Pebb, writer_::PebbWriter,
+    hib_::TrHibernator,
+    page_::PageHandle,
+    reader_::PebbReader,
+    state_::Pebb,
+    writer_::PebbWriter,
 };
 
 fn non_empty_slice<T>(s: &&[T]) -> bool {
@@ -138,11 +142,15 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SlicesIter<'f>
-        = core::iter::Filter<core::array::IntoIter<&'f [T], 1>, fn(&&'f [T]) -> bool>
+    type SlicesIter<'f> =
+        core::iter::Filter<
+            core::array::IntoIter<&'f [T], 1>,
+            fn(&&'f [T]) -> bool,
+        >
     where
         Self: 'f,
         T: 'f;
+
     type Item = T;
 
     fn is_empty(&self) -> bool {
@@ -166,12 +174,9 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type Reclaim<'f>
-        = SegmReclaim<'f>
-    where
-        Self: 'f;
-    type TakeSegmRef<'f>
-        = Option<SegmRef<'f, T, SegmReclaim<'f>>>
+    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
+
+    type TakeSegmRef<'f> = Option<SegmRef<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;
@@ -227,7 +232,7 @@ where
 {
     src_: &'a mut [MaybeUninit<T>],
     offset_: usize,
-    page_: PageHandle<T>,
+    page_: PageHandle<T>,  // FIXME: 应考虑让 PageHandle<T> 只由 PebbWriter 持有，避免多个别名同时持有(因多个 PebbSegmMut 可共存)
     writer_: &'a mut PebbWriter<S, T, H, A>,
     _marker_: core::marker::PhantomData<&'a ()>,
 }
@@ -277,14 +282,15 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SlicesIter<'f>
-        = core::iter::Filter<
-        core::array::IntoIter<&'f [MaybeUninit<T>], 1>,
-        fn(&&'f [MaybeUninit<T>]) -> bool,
-    >
+    type SlicesIter<'f> =
+        core::iter::Filter<
+            core::array::IntoIter<&'f [MaybeUninit<T>], 1>,
+            fn(&&'f [MaybeUninit<T>]) -> bool,
+        >
     where
         Self: 'f,
         T: 'f;
+
     type Item = MaybeUninit<T>;
 
     fn is_empty(&self) -> bool {
@@ -308,12 +314,9 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type Reclaim<'f>
-        = SegmReclaim<'f>
-    where
-        Self: 'f;
-    type TakeSegmMut<'f>
-        = Option<SegmMut<'f, T, SegmReclaim<'f>>>
+    type Reclaim<'f> = SegmReclaim<'f> where Self: 'f;
+
+    type TakeSegmMut<'f> = Option<SegmMut<'f, T, SegmReclaim<'f>>>
     where
         Self: 'f,
         T: 'f;

@@ -181,8 +181,7 @@ impl<'a> IntoFuture for ParkAsync<'a> {
 }
 
 impl<'a> TrMayCancel<'a> for ParkAsync<'a> {
-    type MayCancelFuture<'f, C>
-        = ParkFuture<'a, C>
+    type MayCancelFuture<'f, C> = ParkFuture<'a, C>
     where
         'f: 'a,
         Self: 'f,

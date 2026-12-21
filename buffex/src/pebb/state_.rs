@@ -6,6 +6,7 @@
 //!
 //! 向分配器申请的只有整页大小的内存；复用页帧时保留链表链接，只重置页头状态。
 
+use alloc::alloc::{Allocator, Global};
 use core::{
     alloc::Layout as CoreLayout,
     borrow::Borrow,
@@ -13,7 +14,6 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use alloc::alloc::{Allocator, Global};
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
 
 use super::{
@@ -105,8 +105,8 @@ where
     pub(crate) tail_: Option<PageHandle<T>>,
     pub(crate) evicting_: Option<PageHandle<T>>,
     retain_floor_: PageNo,
-    alloc_: A,
-    page_layout_: CoreLayout,
+    alloc_: A,   // FIXME: allocator 不应该放在 spinning lock 的保护中, allocator 本身就是现成安全的
+    page_layout_: CoreLayout,   // FIXME: page_layout_ 疑似是多余的， PageHeader 规格定好，内存按指针大小对齐，不需要这个 layout
     max_pages_: usize,
     pub(crate) high_water_: usize,
 }
@@ -409,11 +409,17 @@ where
     A: Allocator,
 {
     hib_: H,
-    capacity_: usize,
+    capacity_: usize,     // FIXME: 这个 capacity 对使用者来说有什么作用？和 CoreState 里面的 max_pages_ 的关系是？
     core_: SpinningMutexOwned<CoreState<T, A>>,
+
+    // FIXME: 若 Pebb 活在栈上， ParkFuture 所在的线程崩溃，这个 WaitQueue 还安全吗？
+    // 不要重新发明 wait queue，想使用 CooperativeRwlock arena 版又不想使用 AllocatorClone 的约束，
+    // 可以考虑用 &Allocator 来作为 rwlock 的 Allocator。要么直接采用 AllocatorClone 。
     waits_: WaitQueue,
-    epoch_: AtomicU64,
-    closed_: AtomicBool,
+    epoch_: AtomicU64,    // FIXME: 这个 epoch 的设计用途是什么，为什么需要它？
+    closed_: AtomicBool,  // FIXME: 如何表达所有 reader 都已关闭这种情形
+
+    // FIXME: 为什么这里不能直接 AtomicU64, 或者放在 CoreState? 这个参数背后到底是什么算法，运行效率是哪个O(N)？
     retain_pub_: SpinningMutexOwned<Option<PageNo>>,
 }
 
@@ -679,13 +685,11 @@ where
     T: Clone + Send + Sync,
     H: TrHibernator<T> + Send + Sync,
     A: Allocator + Send + Sync,
-{
-}
+{}
 
 unsafe impl<T, H, A> Sync for Pebb<T, H, A>
 where
     T: Clone + Send + Sync,
     H: TrHibernator<T> + Send + Sync,
     A: Allocator + Send + Sync,
-{
-}
+{}

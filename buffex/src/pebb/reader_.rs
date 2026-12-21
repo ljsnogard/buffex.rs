@@ -484,10 +484,8 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type SegmRef<'f>
-        = PebbSegmRef<'f, S, T, H, A>
-    where
-        Self: 'f;
+    type SegmRef<'f> = PebbSegmRef<'f, S, T, H, A> where Self: 'f;
+
     type Err = PebbConsumerError<H::Error>;
 
     fn try_read<'f>(&'f mut self, demand: &Demand<usize>) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
@@ -502,10 +500,7 @@ where
     H: TrHibernator<T>,
     A: Allocator,
 {
-    type ReadAsync<'f>
-        = PebbReadAsync<'f, 'f, S, T, H, A>
-    where
-        Self: 'f;
+    type ReadAsync<'f> = PebbReadAsync<'f, 'f, S, T, H, A> where Self: 'f;
 
     fn read_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::ReadAsync<'f> {
         PebbReadAsync::new(self, demand)

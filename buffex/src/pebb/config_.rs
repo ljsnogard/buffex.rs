@@ -20,8 +20,8 @@ use core::{
 ///
 /// assert_eq!(PageSize::Z1KB.bytes(), 1024);
 /// assert_eq!(PageSize::Z1MB.bytes(), 1 << 20);
-/// assert_eq!(PageSize::Z1KB << 1, PageSize::Z2KB);
-/// assert_eq!(PageSize::Z2KB >> 1, PageSize::Z1KB);
+/// assert_eq!(PageSize::Z1KB << 2, PageSize::Z4KB);
+/// assert_eq!(PageSize::Z4KB >> 2, PageSize::Z1KB);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PageSize(usize);

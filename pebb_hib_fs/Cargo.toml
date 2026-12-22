@@ -12,6 +12,7 @@ license.workspace = true
 
 [dependencies]
 buffex = { path = "../buffex" }
+buffex_compio_adapt = { path = "../buffex_compio_adapt" }
 pebb_mq = { path = "../pebb_mq" }
 compio = { version = "0.19.*", features = ["fs"] }
 

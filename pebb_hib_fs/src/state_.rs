@@ -7,6 +7,7 @@
 use core::{
     future::Future,
     marker::PhantomPinned,
+    mem::{align_of, size_of},
     pin::Pin,
     ptr::NonNull,
     task::{Context, Poll, Waker},
@@ -17,6 +18,7 @@ use pebb_mq::{PageLayout, PageNo, PebbConsumerError};
 
 use crate::{
     error_::HibernatorError,
+    format_::FileFormat_,
     frame_::{FrameHeader_, frame_align_for_align_, frame_data_offset_for_align_},
 };
 
@@ -52,10 +54,10 @@ pub(crate) struct PageView_ {
     pub(crate) shared_: NonNull<SharedPage_>,
     /// 帧数据区起点相对帧页首的字节偏移。
     pub(crate) data_offset_: usize,
-    /// 视图在数据区内的字节偏移。
-    pub(crate) offset_: usize,
-    /// 视图字节长度。
-    pub(crate) len_: usize,
+    /// 视图在数据区内的元素偏移。
+    pub(crate) item_offset_: usize,
+    /// 视图元素长度。
+    pub(crate) item_count_: usize,
 }
 
 impl PageView_ {
@@ -63,15 +65,15 @@ impl PageView_ {
         frame: NonNull<FrameHeader_>,
         shared: NonNull<SharedPage_>,
         data_offset: usize,
-        offset: usize,
-        len: usize,
+        item_offset: usize,
+        item_count: usize,
     ) -> Self {
         PageView_ {
             frame_: frame,
             shared_: shared,
             data_offset_: data_offset,
-            offset_: offset,
-            len_: len,
+            item_offset_: item_offset,
+            item_count_: item_count,
         }
     }
 }
@@ -107,10 +109,10 @@ pub(crate) struct ReadNode_ {
     pub(crate) next_: *mut ReadNode_,
     pub(crate) queued_: bool,
     pub(crate) page_: PageNo,
-    pub(crate) offset_bytes_: usize,
-    pub(crate) required_bytes_: usize,
-    pub(crate) remaining_bytes_: usize,
-    pub(crate) max_bytes_: usize,
+    pub(crate) offset_items_: usize,
+    pub(crate) required_items_: usize,
+    pub(crate) remaining_items_: usize,
+    pub(crate) max_items_: usize,
     pub(crate) result_: Option<Result<PageView_, PebbConsumerError<HibernatorError>>>,
     pub(crate) waker_: Option<Waker>,
     pub(crate) _pinned_: PhantomPinned,
@@ -120,10 +122,10 @@ impl ReadNode_ {
     pub(crate) fn new_(
         shared: NonNull<SharedPage_>,
         page: PageNo,
-        offset_bytes: usize,
-        required_bytes: usize,
-        remaining_bytes: usize,
-        max_bytes: usize,
+        offset_items: usize,
+        required_items: usize,
+        remaining_items: usize,
+        max_items: usize,
     ) -> Self {
         ReadNode_ {
             shared_: shared,
@@ -131,10 +133,10 @@ impl ReadNode_ {
             next_: core::ptr::null_mut(),
             queued_: false,
             page_: page,
-            offset_bytes_: offset_bytes,
-            required_bytes_: required_bytes,
-            remaining_bytes_: remaining_bytes,
-            max_bytes_: max_bytes,
+            offset_items_: offset_items,
+            required_items_: required_items,
+            remaining_items_: remaining_items,
+            max_items_: max_items,
             result_: None,
             waker_: None,
             _pinned_: PhantomPinned,
@@ -241,7 +243,10 @@ pub(crate) struct Inner_ {
     pub(crate) frame_data_offset_: usize,
     pub(crate) frame_bytes_: usize,
     pub(crate) layout_: PageLayout,
-    pub(crate) upstream_page_bytes_: Option<usize>,
+    pub(crate) upstream_items_per_page_: Option<usize>,
+    pub(crate) read_capacity_items_: usize,
+    pub(crate) format_: FileFormat_,
+    pub(crate) slice_count_: u64,
 
     pub(crate) all_frames_: *mut FrameHeader_,
     pub(crate) free_frames_: *mut FrameHeader_,
@@ -588,17 +593,20 @@ pub(crate) unsafe fn free_push_(inner: &mut Inner_, frame: *mut FrameHeader_) {
 pub(crate) unsafe fn find_cover_(
     inner: &Inner_,
     page: PageNo,
-    offset_bytes: usize,
-    required_bytes: usize,
+    offset_items: usize,
+    required_items: usize,
 ) -> *mut FrameHeader_ {
     // SAFETY: 调用方持有共享锁，缓存链表中的页都有效。
     unsafe {
-        let required_end = offset_bytes.saturating_add(required_bytes);
+        let required_end = offset_items.saturating_add(required_items);
         let mut current = inner.cache_head_;
         while !current.is_null() {
             if (*current).page_ == page
-                && (*current).byte_offset_ <= offset_bytes
-                && required_end <= (*current).byte_offset_.saturating_add((*current).byte_len_)
+                && (*current).item_offset_ <= offset_items
+                && required_end
+                    <= (*current)
+                        .item_offset_
+                        .saturating_add((*current).item_count_)
             {
                 return current;
             }
@@ -615,20 +623,20 @@ pub(crate) unsafe fn find_cover_(
 pub(crate) unsafe fn fail_read_plan_(
     inner: &mut Inner_,
     page: PageNo,
-    start_bytes: usize,
-    len_bytes: usize,
+    start_items: usize,
+    item_count: usize,
     err: HibernatorError,
 ) -> Option<Waker> {
-    let end = start_bytes.saturating_add(len_bytes);
+    let end = start_items.saturating_add(item_count);
     // SAFETY: 调用方持有共享锁，队列节点有效。
     unsafe {
         let mut node = inner.read_head_;
         while !node.is_null() {
             if (*node).page_ == page
-                && (*node).offset_bytes_ >= start_bytes
+                && (*node).offset_items_ >= start_items
                 && (*node)
-                    .offset_bytes_
-                    .saturating_add((*node).required_bytes_)
+                    .offset_items_
+                    .saturating_add((*node).required_items_)
                     <= end
             {
                 (*node).result_ = Some(Result::Err(PebbConsumerError::Hibernator(err)));
@@ -676,12 +684,17 @@ impl Future for WaitWork_ {
 }
 
 /// 设置上游 PEBB 页布局。返回是否与构造时布局一致。
-pub(crate) fn set_upstream_layout_(inner: &mut Inner_, layout: PageLayout) -> bool {
-    if layout.bytes() == 0 || layout != inner.layout_ {
-        inner.upstream_page_bytes_ = None;
+pub(crate) fn set_upstream_layout_<T>(inner: &mut Inner_, layout: PageLayout) -> bool {
+    let item_size = size_of::<T>();
+    if layout.bytes() == 0
+        || item_size == 0
+        || !layout.bytes().is_multiple_of(item_size)
+        || layout != inner.layout_
+    {
+        inner.upstream_items_per_page_ = None;
         return false;
     }
-    inner.upstream_page_bytes_ = Some(layout.bytes());
+    inner.upstream_items_per_page_ = Some(layout.bytes() / item_size);
     true
 }
 
@@ -689,17 +702,16 @@ pub(crate) fn set_upstream_layout_(inner: &mut Inner_, layout: PageLayout) -> bo
 ///
 /// 数据帧在创建时按上游布局对齐分配；若一页放不下页头与至少一个数据字节，
 /// 返回 `None`。
-pub(crate) fn frame_layout_for_(
+pub(crate) fn frame_layout_for_<T>(
     page_size: usize,
     layout: PageLayout,
 ) -> Option<(usize, usize, usize)> {
-    let upstream_align = layout.align();
-    if layout.bytes() == 0 || upstream_align == 0 || !upstream_align.is_power_of_two() {
+    if layout.align() == 0 || !layout.align().is_power_of_two() {
         return None;
     }
-    let align = frame_align_for_align_(upstream_align);
+    let align = frame_align_for_align_(layout.align().max(align_of::<T>()));
     let offset = frame_data_offset_for_align_(align);
-    if offset >= page_size {
+    if offset >= page_size || page_size - offset < size_of::<T>() {
         return None;
     }
     Some((align, offset, page_size - offset))

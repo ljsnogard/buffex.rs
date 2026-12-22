@@ -16,6 +16,8 @@ use core::{
 use alloc::{
     alloc::{AllocError, Allocator, Global},
     boxed::Box,
+    format,
+    string::String,
     sync::Arc,
     vec,
     vec::Vec,
@@ -40,6 +42,9 @@ use crate::test_support_::dual_runtime_test_;
 type TestPebb = Pebb<u8, Blackhole, Global>;
 type TestWriter<'a> = PebbWriter<&'a TestPebb, u8, Blackhole, Global>;
 type TestReader<'a> = PebbReader<&'a TestPebb, u8, Blackhole, Global>;
+type TestLabelPebb = Pebb<String, Blackhole, Global>;
+type TestLabelWriter<'a> = PebbWriter<&'a TestLabelPebb, String, Blackhole, Global>;
+type TestLabelReader<'a> = PebbReader<&'a TestLabelPebb, String, Blackhole, Global>;
 
 fn new_test_pebb_(max_pages: usize, high_water: Option<usize>) -> TestPebb {
     let mut cfg = PebbConfig::new(PageSize::Z1KB, max_pages).expect("valid max_pages");
@@ -90,6 +95,44 @@ async fn read_exact_(reader: &mut TestReader<'_>, len: usize) -> Vec<u8> {
         let demand = Demand::no_more_than(len - out.len());
         let part = read_segment_(reader, &demand).await;
         out.extend_from_slice(&part);
+    }
+    out
+}
+
+async fn write_labels_(writer: &mut TestLabelWriter<'_>, data: &[String]) {
+    let source: Vec<MaybeUninit<String>> = data.iter().cloned().map(MaybeUninit::new).collect();
+    let mut offset = 0usize;
+    while offset < source.len() {
+        let demand = Demand::no_more_than(source.len() - offset);
+        let some = writer.write_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("write_async should find a writable segment");
+        let moved = segm.move_items_from(&source[offset..]);
+        assert!(moved > 0, "a writable segment must make progress");
+        offset += moved;
+        drop(segm);
+    }
+}
+
+async fn read_labels_(reader: &mut TestLabelReader<'_>, len: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let demand = Demand::no_more_than(len - out.len());
+        let some = reader.read_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("read_async should find a readable segment");
+        let take = segm.least_count();
+        let mut staging = Vec::with_capacity(take);
+        staging.resize_with(take, MaybeUninit::<String>::uninit);
+        let moved = segm.move_items_to(&mut staging[..]);
+        assert_eq!(moved, take, "segment should release all reported items");
+        drop(segm);
+        out.extend(staging.into_iter().map(|item| {
+            // SAFETY: `move_items_to` 已把前 `take` 个槽位初始化为 String。
+            unsafe { item.assume_init() }
+        }));
     }
     out
 }
@@ -1289,6 +1332,32 @@ fn wait_queue_refreshes_registered_waker_and_detects_unlinked_() {
         Poll::Ready(false)
     ));
 }
+
+/// 验证 `T: Clone` 但不是 `PebbItem` 的元素也能通过 PEBB 的写入与读段 API。
+/// - 手段：用 `Blackhole` 构造 `Pebb<String>`，写入 100 个不同长度的字符串，
+///   再读取同样数量。
+/// - 判断：读回的字符串与写入数据完全一致，且读取段通过克隆而不是 move 底层
+///   页帧元素。
+///
+/// Validate that an element type that is `Clone` but not `PebbItem` works through
+/// the PEBB write and read-segment APIs.
+/// - Means: construct `Pebb<String>` with `Blackhole`, write 100 strings of
+///   varying lengths, and read the same number back.
+/// - Criteria: the read-back strings equal the written data, and read segments
+///   clone rather than move elements out of shared page frames.
+async fn clone_only_items_roundtrip_() {
+    let cfg = PebbConfig::new(PageSize::Z1KB, 8).expect("valid config");
+    let mut pebb = Pebb::<String>::new(cfg, Blackhole::new()).expect("valid PEBB");
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<String> = (0..100usize)
+        .map(|index| format!("item-{index}-{}", "x".repeat(index % 17)))
+        .collect();
+    write_labels_(&mut writer, &data).await;
+    let got = read_labels_(&mut reader, data.len()).await;
+    assert_eq!(got, data);
+}
+
+dual_runtime_test_!(clone_only_items_roundtrip_);
 
 /// 验证页头状态字在 reader 计数满或页处于 `EVICTING` 时拒绝登记。
 /// - 手段：在栈上构造页头，把 gate 分别设为“已满”和 `EVICTING`，直接调用

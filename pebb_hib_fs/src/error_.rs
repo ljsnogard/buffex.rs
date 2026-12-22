@@ -1,8 +1,13 @@
 //! Hibernator 自身错误。
 
-use std::{fmt, io};
+use std::{convert::Infallible, fmt, io};
 
 use pebb_mq::PageNo;
+
+use buffex::x_deps::abs_buff::{
+    IncompleteError, SliceBuffError,
+    error::{ReadErrTag, TrTaggedError, WriteErrTag},
+};
 
 /// Hibernator 的读写错误。
 ///
@@ -35,17 +40,17 @@ pub enum HibernatorError {
         /// 至少需要的字节数。
         needed: usize,
     },
-    /// 元素是零大小类型（由 PEBB 构造路径拒绝；hibernator 本身不再产生该错误）。
+    /// 元素是零大小类型；PEBB 构造与 hibernator 创建路径都会拒绝。
     ZeroSizedItem,
     /// 内存页分配失败。
     AllocationFailed,
     /// 页规格尚未设置或无法计算字节布局。
     InvalidLayout,
-    /// 写入的页数据字节数与上游 `PageLayout::bytes` 不一致。
+    /// 写入的页数据元素数与上游页元素容量不一致。
     InvalidPageLength {
-        /// 上游页数据字节数。
+        /// 上游页元素容量。
         expected: usize,
-        /// 实际传入的字节数。
+        /// 实际传入的元素数。
         got: usize,
     },
     /// 页号不连续。
@@ -55,13 +60,36 @@ pub enum HibernatorError {
         /// 实际传入的页号。
         got: PageNo,
     },
-    /// 一次返回无法连续提供 `Demand.min()` 要求的字节数。
+    /// 一次返回无法连续提供 `Demand.min()` 要求的元素数。
     DemandTooLarge {
-        /// 需要连续提供的字节数。
+        /// 需要连续提供的元素数。
         required: usize,
-        /// 单个 hibernator 内存页能提供的字节数。
+        /// 单个 hibernator 内存页能提供的元素数。
         capacity: usize,
     },
+    /// 编解码器或编码数据不满足当前格式。
+    Codec,
+    /// 变长编码的单个元素超过切片载荷容量。
+    EncodedItemTooLarge {
+        /// 单个切片可保存的最大载荷字节数。
+        capacity: usize,
+    },
+    /// 编码器实际写出的字节数与固定步长契约不一致。
+    EncodedLengthMismatch {
+        /// 按固定步长与元素数计算出的期望字节数。
+        expected: usize,
+        /// 编码器实际写出的字节数。
+        got: usize,
+    },
+    /// 解码器实际恢复的元素数与请求不一致。
+    InvalidDecodedCount {
+        /// 期望恢复的元素数。
+        expected: usize,
+        /// 实际恢复的元素数。
+        got: usize,
+    },
+    /// 文件头、切片头或切片顺序不满足格式约束。
+    InvalidFileData,
     /// 页号到文件偏移的转换溢出。
     OffsetOverflow,
     /// 内部状态不满足预期。
@@ -111,8 +139,24 @@ impl fmt::Display for HibernatorError {
             }
             HibernatorError::DemandTooLarge { required, capacity } => write!(
                 f,
-                "hibernator cannot provide {required} contiguous bytes, one memory page holds {capacity}"
+                "hibernator cannot provide {required} contiguous items, one memory page holds {capacity}"
             ),
+            HibernatorError::Codec => write!(f, "hibernator codec failed"),
+            HibernatorError::EncodedItemTooLarge { capacity } => write!(
+                f,
+                "hibernator encoded item exceeds slice payload capacity {capacity}"
+            ),
+            HibernatorError::EncodedLengthMismatch { expected, got } => write!(
+                f,
+                "hibernator encoder wrote {got} bytes, expected {expected}"
+            ),
+            HibernatorError::InvalidDecodedCount { expected, got } => write!(
+                f,
+                "hibernator decoder produced {got} items, expected {expected}"
+            ),
+            HibernatorError::InvalidFileData => {
+                write!(f, "hibernator file data does not match its declared format")
+            }
             HibernatorError::OffsetOverflow => {
                 write!(f, "hibernator page offset overflow")
             }
@@ -125,3 +169,58 @@ impl fmt::Display for HibernatorError {
 }
 
 impl std::error::Error for HibernatorError {}
+
+impl From<Infallible> for HibernatorError {
+    fn from(never: Infallible) -> Self {
+        match never {}
+    }
+}
+
+impl From<SliceBuffError<ReadErrTag>> for HibernatorError {
+    fn from(_: SliceBuffError<ReadErrTag>) -> Self {
+        HibernatorError::Codec
+    }
+}
+
+impl From<SliceBuffError<WriteErrTag>> for HibernatorError {
+    fn from(_: SliceBuffError<WriteErrTag>) -> Self {
+        HibernatorError::Codec
+    }
+}
+
+impl From<IncompleteError<SliceBuffError<ReadErrTag>>> for HibernatorError {
+    fn from(err: IncompleteError<SliceBuffError<ReadErrTag>>) -> Self {
+        match err {
+            IncompleteError::Io { err, .. } => err.into(),
+            IncompleteError::Unsatisfied { .. } => HibernatorError::Codec,
+        }
+    }
+}
+
+impl From<IncompleteError<SliceBuffError<WriteErrTag>>> for HibernatorError {
+    fn from(err: IncompleteError<SliceBuffError<WriteErrTag>>) -> Self {
+        match err {
+            IncompleteError::Io { err, .. } => err.into(),
+            IncompleteError::Unsatisfied { .. } => HibernatorError::Codec,
+        }
+    }
+}
+
+impl From<IncompleteError<HibernatorError>> for HibernatorError {
+    fn from(err: IncompleteError<HibernatorError>) -> Self {
+        match err {
+            IncompleteError::Io { err, .. } => err,
+            IncompleteError::Unsatisfied { .. } => HibernatorError::Codec,
+        }
+    }
+}
+
+impl TrTaggedError<WriteErrTag> for HibernatorError {
+    fn err_tag(&self) -> WriteErrTag {
+        match self {
+            HibernatorError::Cancelled => WriteErrTag::Cancelled,
+            HibernatorError::Closed => WriteErrTag::Closing,
+            _ => WriteErrTag::Propagated,
+        }
+    }
+}

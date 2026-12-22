@@ -1,6 +1,7 @@
 #![feature(impl_trait_in_assoc_type)]
 #![feature(unboxed_closures)]
 #![no_std]
+#![allow(async_fn_in_trait)]
 
 //! Paged Evicting Broadcast Buffer（PEBB）初版。
 //!
@@ -16,11 +17,13 @@
 //! - 页帧通过页头内的指针组成侵入式链表，内部不使用 `Vec`；
 //! - 页帧只向 `A: Allocator + Send` 申请整页内存；reader 槽位等控制结构由以
 //!   `A` 为 backing 的 `BumpListAlloc` 分配；不要求 `A: Clone` / `A: Default`；
-//! - 元素类型 `T` 必须实现 [`PebbItem`]（按位可存储、无 Drop/指针/无效位模式）；
-//!   [`Pebb`] 负责 `[T]` 与字节之间的换算；
+//! - 元素类型 `T` 只需实现 `Clone`；`Pebb<T>` 负责热页的 `T` 存储与冷页元素计数；
+//! - hibernator 对 `T` 泛型，写端接收 `&[T]`、读端返回 `Page: AsRef<[T]>`，并通过
+//!   关联的 encoder/decoder 在 `T` 与字节之间转换；默认的 [`MemoryEncoder`] /
+//!   [`MemoryDecoder`] 要求 `T: PebbItem`（按位可存储、无 Drop/指针/无效位模式）；
 //! - hibernator 写端/读端分离，并通过 [`PageLayout`] 显式传递上游页的数据
-//!   字节数与对齐；hibernator 接口本身只处理字节页；
-//! - 首版只提供黑洞 hibernator 实现。
+//!   字节数与对齐；
+//! - 自带的 [`Blackhole`] 对所有 `T: Clone` 提供无操作实现。
 
 #[cfg(test)]
 extern crate std;
@@ -42,7 +45,10 @@ mod writer_;
 
 pub use config_::{PageSize, PebbConfig, PebbConfigError};
 pub use error_::{PebbConsumerError, PebbProducerError};
-pub use hib_::{Blackhole, PageLayout, TrHibernator, TrHibernatorRead, TrHibernatorWrite};
+pub use hib_::{
+    Blackhole, MemoryDecoder, MemoryEncoder, PageLayout, TrHibernator, TrHibernatorDecoder,
+    TrHibernatorEncoder, TrHibernatorRead, TrHibernatorWrite,
+};
 pub use item_::PebbItem;
 pub use page_::PageNo;
 #[doc(hidden)]

@@ -14,10 +14,12 @@ use pebb_mq::PageSize;
 /// `memory_pages` 是 hibernator 的全部内存页数量，**包含**：
 ///
 /// * 1 页控制页（共享状态、等待队列和缓存链表的页头）；
-/// * 1 页写端暂存页；
+/// * 1 页写端暂存页；它在写页编码和冷页解码时被互斥借用为字节暂存页；
 /// * 其余页用于读端缓存；返回值 `Page` 借出的窗口仍占着这些页，直到读者释放。
 ///
 /// 因此至少需要 3 页。`page_size` 必须是 1KiB..=4GiB 之间且为 2 的幂。
+/// `page_size` 描述的是 hibernator 自有的整页；上游 PEBB 页布局由创建时的
+/// [`pebb_mq::PageLayout`](pebb_mq::PageLayout) 单独传入。
 ///
 /// `retain_file` 控制最后一个 hibernator 句柄释放、I/O 线程退出后是否保留数据文件。
 /// 默认为 `false`：退出时删除创建时指定路径上的文件。通过

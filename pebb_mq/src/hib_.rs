@@ -1,14 +1,15 @@
-//! Hibernator 写端/读端接口与黑洞实现。
+//! Hibernator 写端/读端接口、内存 codec 与黑洞实现。
 //!
 //! Hibernator 被抽象成**按上游 PEBB 页寻址的冷页存储**：
 //!
-//! * PEBB 通过 [`TrHibernatorWrite`] 的唯一写端把写满的页按原页号、原内容写入
+//! * PEBB 通过 [`TrHibernatorWrite`] 的唯一写端把写满的页按原页号、原元素内容写入
 //!   hibernator；
-//! * reader 通过 [`TrHibernatorRead`] 请求某一页从页内偏移开始的数据；
+//! * reader 通过 [`TrHibernatorRead`] 请求某一页从页内元素偏移开始的数据；
 //! * 页号与页内偏移都以 PEBB 的上游页坐标为基准；hibernator 的磁盘页大小和
 //!   内部布局可以不同，由实现负责映射；
 //! * PEBB 向 hibernator 传入 [`PageLayout`]，显式告知上游页的数据字节数与
 //!   对齐要求；
+//! * hibernator 可以把 `T` 与字节之间的转换交给关联的 encoder/decoder；
 //! * PEBB 用 [`TrHibernatorRead::set_retain_floor`] 把“所有 reader 中最旧的
 //!   位置”作为保留提示送给 hibernator。
 //!
@@ -21,13 +22,15 @@
 use core::{
     convert::Infallible,
     fmt, future,
+    marker::PhantomData,
+    mem::MaybeUninit,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use alloc::sync::Arc;
 
 use abs_buff::{
-    Demand,
+    Demand, IncompleteError, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
     x_deps::{abs_cancel, anylr},
 };
 use abs_cancel::TrMayCancel;
@@ -44,8 +47,8 @@ use super::{
 /// 上游 PEBB 页的数据布局：一页的数据字节数与元素对齐要求。
 ///
 /// `bytes` 是一个上游 PEBB 页中元素数据的字节数（不包含 PEBB 自己的页头），
-/// `align` 是元素类型 `T` 的对齐要求。hibernator 只负责按字节保存和返回这段
-/// 数据；`T` 的解释与生命周期由 `Pebb<T>` 负责。
+/// `align` 是元素类型 `T` 的对齐要求。hibernator 只负责按自己编码后的格式保存
+/// 和返回数据；`T` 的生命周期由 hibernator 的解码器与 PEBB 共同保证。
 ///
 /// 一个 hibernator 只服务一个 PEBB，因此 `Hibernator` 在构造时就需要布局；
 /// `PageLayout::for_pebb::<T>` 可由 PEBB 页大小计算出正确的布局。
@@ -128,7 +131,7 @@ impl PageLayout {
     /// assert_eq!(layout.align(), core::mem::align_of::<u64>());
     /// assert_eq!(layout.bytes() % core::mem::size_of::<u64>(), 0);
     /// ```
-    pub fn for_pebb<T: PebbItem>(page_size: PageSize) -> Result<Self, PebbConfigError> {
+    pub fn for_pebb<T>(page_size: PageSize) -> Result<Self, PebbConfigError> {
         validate_page_size_(page_size)?;
         let capacity = page_capacity_::<T>(page_size.bytes())?;
         Self::from_capacity_::<T>(capacity).ok_or(PebbConfigError::CapacityOverflow)
@@ -154,11 +157,104 @@ impl fmt::Display for PageLayout {
     }
 }
 
+/// 把 `&[T]` 编码后写进字节设备的 encoder。
+///
+/// 实现者需要满足以下页面语义：
+///
+/// * 每次 [`encode`](Self::encode) 接收的是一段**完整元素**；
+/// * 当 [`fixed_stride`](Self::fixed_stride) 返回 `Some(stride)` 时，编码 `n`
+///   个元素必须恰好写出 `n * stride` 字节，且每个元素在输出中占用固定步长；
+/// * 当返回 `None` 时，编码器可以变长；上位 hibernator 会按元素边界切分切片，
+///   并通过 decoder 的 `skip` 参数支持从切片中部开始读取；
+/// * 编码状态不得依赖上一次调用留下的未消费字节；同一个 encoder 可以按页、
+///   按元素或按连续元素段重复调用。
+///
+/// 错误类型 `E` 由调用方选定。实现通常只需要把自身错误、设备错误以及
+/// [`IncompleteError`] 转成 `E`。
+pub trait TrHibernatorEncoder<T> {
+    /// 编码器自身的错误类型。
+    type Error: fmt::Debug + fmt::Display;
+
+    /// 返回每个 `T` 编码后的固定字节数；`None` 表示变长编码。
+    ///
+    /// 默认返回 `None`。默认的内存 codec 返回 `Some(size_of::<T>())`。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::{MemoryEncoder, TrHibernatorEncoder};
+    ///
+    /// let encoder = MemoryEncoder::<u32>::new();
+    /// assert_eq!(
+    ///     TrHibernatorEncoder::<u32>::fixed_stride(&encoder),
+    ///     Some(core::mem::size_of::<u32>()),
+    /// );
+    /// ```
+    fn fixed_stride(&self) -> Option<usize> {
+        Option::None
+    }
+
+    /// 把 `data` 中的完整元素编码后写入 `writer`。
+    ///
+    /// 取消由 future drop 传播；实现不得在把半个元素提交给上层可见位置后才
+    /// 返回成功。默认内存 codec 使用内存切片设备，立刻就绪且天然可取消。
+    async fn encode<'a, W, E>(&'a mut self, data: &'a [T], writer: &'a mut W) -> Result<(), E>
+    where
+        W: TrBuffWrite<u8> + 'a,
+        E: From<Self::Error>
+            + From<<W as TrBuffTryWrite<u8>>::Err>
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+        T: 'a;
+}
+
+/// 从字节设备恢复 `T` 并写进 `TrBuffWrite<T>` 的 decoder。
+///
+/// decoder 从输入字节流开头解析完整的元素，先跳过 `skip` 个元素，再只把后续
+/// `count` 个元素写进 `writer`。`skip` 用于变长格式按元素下标定位：切片从页内
+/// 较前的位置开始编码，但读取请求可能落在切片中部。
+///
+/// 输出 `writer` 通常由 hibernator 提供：它把 `T` 直接写入读缓存内存页。实现
+/// 只需通过 [`TrBuffWrite`] 的段接口写入，不应分配额外的 `T` 容器。
+///
+/// 错误类型 `E` 由调用方选定；实现通常需要把自身错误、输入/输出设备错误以及
+/// [`IncompleteError`] 转成 `E`。
+pub trait TrHibernatorDecoder<T> {
+    /// 解码器自身的错误类型。
+    type Error: fmt::Debug + fmt::Display;
+
+    /// 从 `reader` 跳过 `skip` 个元素，再把随后 `count` 个元素写入 `writer`。
+    ///
+    /// `reader` 从一段编码字节的开头开始；实现必须按元素边界解析 `skip` 个元素
+    /// 并丢弃，然后只输出接下来的 `count` 个元素。`count == 0` 时实现应当只跳过
+    /// `skip` 个元素（或立即成功）。
+    ///
+    /// 取消由 future drop 传播。默认内存 codec 天然可取消。
+    async fn decode<'a, R, W, E>(
+        &'a mut self,
+        reader: &'a mut R,
+        skip: usize,
+        count: usize,
+        writer: &'a mut W,
+    ) -> Result<(), E>
+    where
+        R: TrBuffRead<u8> + 'a,
+        W: TrBuffWrite<T> + 'a,
+        E: From<Self::Error>
+            + From<<R as TrBuffTryRead<u8>>::Err>
+            + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
+            + From<<W as TrBuffTryWrite<T>>::Err>
+            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>,
+        T: 'a;
+}
+
 /// Hibernator 的总入口：持有共享状态并在拆分时创建写端和读端。
 ///
 /// PEBB 构造时会把 hibernator 拆成唯一写端和至少一个读端，并传入上游页规格
 /// [`PageLayout`]。实现者应把共享状态放入写端/读端句柄（例如内部使用 `Arc`），
 /// 因为总入口本身在拆分后会被消费掉。
+///
+/// `Encoder`/`Decoder` 是关联类型而不是 trait 泛型参数：PEBB 只需要知道
+/// `H: TrHibernator<T>`，不需要在 `Pebb<T, H, A>` 上再增加两个 codec 泛型参数。
 ///
 /// # Examples
 ///
@@ -166,28 +262,36 @@ impl fmt::Display for PageLayout {
 /// use pebb_mq::{Blackhole, PageLayout, TrHibernator};
 ///
 /// let (writer, reader) =
-///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
+///     TrHibernator::<u8>::split(Blackhole::new(), PageLayout::new(1, 1));
 /// let _ = (writer, reader);
 /// ```
-pub trait TrHibernator: Sized {
+pub trait TrHibernator<T>: Sized
+where
+    T: Clone,
+{
     /// hibernator 自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
-    /// 读取操作返回的页数据；以字节切片暴露，由 PEBB 按元素布局解释。
-    type Page: AsRef<[u8]>;
+    /// 读取操作返回的页数据；以元素切片暴露。
+    type Page: AsRef<[T]>;
+
+    /// 把 `&[T]` 编码成字节的 codec 类型。
+    type Encoder: TrHibernatorEncoder<T>;
+
+    /// 从字节恢复 `T` 的 codec 类型。
+    type Decoder: TrHibernatorDecoder<T>;
 
     /// 写端类型。PEBB 只持有并访问一个写端句柄。
-    type Writer: TrHibernatorWrite<Error = Self::Error>;
+    type Writer: TrHibernatorWrite<T, Error = Self::Error>;
 
     /// 读端类型。PEBB 内部共享一个读端句柄，供所有 reader 调用。
-    type Reader: TrHibernatorRead<Error = Self::Error, Page = Self::Page>;
+    type Reader: TrHibernatorRead<T, Error = Self::Error, Page = Self::Page>;
 
     /// 把 hibernator 拆成写端和读端，并告知上游 PEBB 页规格。
     ///
     /// 页规格描述的是**上游 PEBB 页的数据布局**，不是 hibernator 的磁盘页。实现者可以
-    /// 在内部按自己的页大小重新组织，但对外必须接受 PEBB 的页号和页内偏移，
-    /// 返回同一上游页坐标下的数据。返回的 [`TrHibernator::Page`] 字节起点必须
-    /// 满足 `layout.align()` 对齐要求。
+    /// 在内部按自己的页大小重新组织，但对外必须接受 PEBB 的页号和页内元素偏移，
+    /// 返回同一上游页坐标下的元素。
     fn split(self, layout: PageLayout) -> (Self::Writer, Self::Reader);
 }
 
@@ -217,30 +321,35 @@ pub trait TrHibernator: Sized {
 /// }
 ///
 /// let (mut writer, _reader) =
-///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
+///     TrHibernator::<u8>::split(Blackhole::new(), PageLayout::new(1, 1));
 /// let _ = block_on(TrHibernatorWrite::write_page_async(
 ///     &mut writer, 0, &[1u8],
 /// ));
 /// ```
-pub trait TrHibernatorWrite {
+pub trait TrHibernatorWrite<T>: Sized
+where
+    T: Clone,
+{
     /// hibernator 写端自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
     /// 写入一页的 future。
     type WritePageAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     /// 写入一个完整的上游 PEBB 页。
     ///
-    /// `data` 长度是 PEBB 单页的数据字节数（由 [`PageLayout::bytes`] 给出），
+    /// `data` 的长度是 PEBB 单页的元素容量（由 [`PageLayout`] 与 `T` 的大小推得），
     /// 页号按上游 PEBB 页号传入。
     ///
     /// 取消安全契约：future 在就绪前被丢弃时，不得向读者暴露半页数据；调用方
     /// 会用同一页号重试整页写入。
-    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [u8]) -> Self::WritePageAsync<'f>
+    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [T]) -> Self::WritePageAsync<'f>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     /// 同步刷新写端。
     fn try_flush(&mut self) -> Result<(), Self::Error>;
@@ -248,12 +357,15 @@ pub trait TrHibernatorWrite {
     /// 刷新写端的 future。
     type FlushAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     /// 刷新写端（跨进程实现可能失败）。
     fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f,
+        T: 'f;
 
     /// 同步关闭写端。
     fn close(&mut self) -> Result<(), Self::Error>;
@@ -261,12 +373,15 @@ pub trait TrHibernatorWrite {
     /// 关闭写端的 future。
     type CloseAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     /// 关闭写端（封生产端）。
     fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f,
+        T: 'f;
 }
 
 /// Hibernator 读端接口。
@@ -299,11 +414,11 @@ pub trait TrHibernatorWrite {
 /// }
 ///
 /// let (mut writer, reader) =
-///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
+///     TrHibernator::<u8>::split(Blackhole::new(), PageLayout::new(1, 1));
 /// let _ = block_on(TrHibernatorWrite::write_page_async(
 ///     &mut writer, 0, &[1u8],
 /// ));
-/// let out = block_on(TrHibernatorRead::read_page_async(
+/// let out = block_on(TrHibernatorRead::<u8>::read_page_async(
 ///     &reader, 0, 0, &Demand::no_more_than(1),
 /// ));
 /// match out.pick_right() {
@@ -311,30 +426,28 @@ pub trait TrHibernatorWrite {
 ///     _ => panic!("expected Lost"),
 /// }
 /// ```
-///
-/// # Safety
-///
-/// 实现者必须保证：该读端已通过 [`TrHibernator::split`] 获得上游
-/// [`PageLayout`]，并且 `read_page_async` 成功返回的 [`Page`](Self::Page)
-/// 字节切片起点满足该布局的 `align`，且在请求范围内提供足够的连续字节。
-/// PEBB 会在该字节切片上直接构造 `&[T]`，违反对齐或长度约束会产生未定义行为。
-pub unsafe trait TrHibernatorRead {
+pub trait TrHibernatorRead<T>: Sized
+where
+    T: Clone,
+{
     /// hibernator 读端自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
-    /// 读取时返回的页数据；以字节切片暴露，由 PEBB 按元素布局解释。
-    type Page: AsRef<[u8]>;
+    /// 读取时返回的页数据；以元素切片暴露。
+    type Page: AsRef<[T]>;
 
     /// 从冷存储读取一页的 future。
     type ReadPageAsync<'f>: TrMayCancel<'f, MayCancelOutput = SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
-    /// 请求 `page` 页从字节偏移 `offset` 开始的连续数据。
+    /// 请求 `page` 页从元素偏移 `offset` 开始的连续数据。
     ///
-    /// `demand` 的上下界同样以**字节**为单位。返回 `SomeOf::Left(page)` 时，
-    /// `page` 应从字节 `offset` 起提供连续字节（实现可以多返回，PEBB 会按
-    /// 元素容量与 demand 截断）。返回页的字节起点必须满足 `PageLayout::align`。
+    /// `demand` 的上下界同样以**元素**为单位。返回 `SomeOf::Left(page)` 时，
+    /// `page` 应从元素 `offset` 起提供连续元素（实现可以多返回，PEBB 会按
+    /// 元素容量与 demand 截断）。返回页中的每个元素都必须是已经由 decoder
+    /// 成功构造的合法 `T`。
     fn read_page_async<'f>(
         &'f self,
         page: PageNo,
@@ -342,12 +455,183 @@ pub unsafe trait TrHibernatorRead {
         demand: &'f Demand<usize>,
     ) -> Self::ReadPageAsync<'f>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f,
+        T: 'f;
 
     /// 告知 hibernator：页号 `< floor` 的页不再被任何上层 reader 需要。
     ///
     /// 这是提示而不是强制回收命令；实现可以据此释放内存，也可以忽略。
     fn set_retain_floor(&self, floor: PageNo);
+}
+
+/// 默认内存 encoder：把 `T` 按原始内存字节写入 `TrBuffWrite<u8>`。
+///
+/// 只在 `T: PebbItem` 时实现 [`TrHibernatorEncoder`]；`PebbItem` 的“无 padding、
+/// 任意位模式合法、无 Drop/指针”契约保证按字节复制与恢复是安全的。
+///
+/// # Examples
+///
+/// ```
+/// use pebb_mq::MemoryEncoder;
+///
+/// let encoder = MemoryEncoder::<u32>::new();
+/// let _ = encoder;
+/// ```
+pub struct MemoryEncoder<T> {
+    _marker_: PhantomData<fn() -> T>,
+}
+
+impl<T> MemoryEncoder<T> {
+    /// 创建适用元素类型 `T` 的内存 encoder。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::MemoryEncoder;
+    ///
+    /// let _ = MemoryEncoder::<u8>::new();
+    /// ```
+    pub const fn new() -> Self {
+        MemoryEncoder {
+            _marker_: PhantomData,
+        }
+    }
+}
+
+impl<T> Default for MemoryEncoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 默认内存 decoder：把字节流按 `size_of::<T>()` 恢复成 `T`。
+///
+/// 只在 `T: PebbItem` 时实现 [`TrHibernatorDecoder`]。
+///
+/// # Examples
+///
+/// ```
+/// use pebb_mq::MemoryDecoder;
+///
+/// let decoder = MemoryDecoder::<u32>::new();
+/// let _ = decoder;
+/// ```
+pub struct MemoryDecoder<T> {
+    _marker_: PhantomData<fn() -> T>,
+}
+
+impl<T> MemoryDecoder<T> {
+    /// 创建适用元素类型 `T` 的内存 decoder。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::MemoryDecoder;
+    ///
+    /// let _ = MemoryDecoder::<u8>::new();
+    /// ```
+    pub const fn new() -> Self {
+        MemoryDecoder {
+            _marker_: PhantomData,
+        }
+    }
+}
+
+impl<T> Default for MemoryDecoder<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> TrHibernatorEncoder<T> for MemoryEncoder<T>
+where
+    T: PebbItem,
+{
+    type Error = Infallible;
+
+    fn fixed_stride(&self) -> Option<usize> {
+        Option::Some(core::mem::size_of::<T>())
+    }
+
+    async fn encode<'a, W, E>(&'a mut self, data: &'a [T], writer: &'a mut W) -> Result<(), E>
+    where
+        W: TrBuffWrite<u8> + 'a,
+        E: From<Self::Error>
+            + From<<W as TrBuffTryWrite<u8>>::Err>
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+        T: 'a,
+    {
+        let byte_len = core::mem::size_of::<T>().saturating_mul(data.len());
+        // SAFETY: `T: PebbItem` 保证 `T` 无 padding、按位可存储且没有指针/Drop；
+        // 切片起点按 `T` 对齐，长度由元素数与 `size_of::<T>()` 精确计算。
+        let bytes = unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) };
+        let _ = writer.write_all_async(bytes).await?;
+        Result::Ok(())
+    }
+}
+
+impl<T> TrHibernatorDecoder<T> for MemoryDecoder<T>
+where
+    T: PebbItem,
+{
+    type Error = Infallible;
+
+    async fn decode<'a, R, W, E>(
+        &'a mut self,
+        reader: &'a mut R,
+        skip: usize,
+        count: usize,
+        writer: &'a mut W,
+    ) -> Result<(), E>
+    where
+        R: TrBuffRead<u8> + 'a,
+        W: TrBuffWrite<T> + 'a,
+        E: From<Self::Error>
+            + From<<R as TrBuffTryRead<u8>>::Err>
+            + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
+            + From<<W as TrBuffTryWrite<T>>::Err>
+            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>,
+        T: 'a,
+    {
+        let size = core::mem::size_of::<T>();
+        if size == 0 {
+            // `T: PebbItem` 且为零大小类型时没有需要读取的字节；按零大小类型的
+            // 唯一值构造并写入，跳过阶段也不需要消费输入。
+            for _ in 0..count {
+                // SAFETY: 零大小类型没有未初始化的位；`PebbItem` 允许任意位模式。
+                let value = unsafe { MaybeUninit::<T>::zeroed().assume_init() };
+                let _ = writer
+                    .write_all_async(core::slice::from_ref(&value))
+                    .await?;
+            }
+            return Result::Ok(());
+        }
+        for _ in 0..skip {
+            let mut slot = MaybeUninit::<T>::uninit();
+            // SAFETY: `slot` 独占地借用为 `size` 个未初始化字节；读取只会写入这些
+            // 字节，且不会同时存在别的别名。
+            let buf = unsafe {
+                core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
+            };
+            let _ = reader.read_all_async(buf).await?;
+        }
+        for _ in 0..count {
+            let mut slot = MaybeUninit::<T>::uninit();
+            // SAFETY: 同跳过阶段；读完 `size` 个字节后，`PebbItem` 保证该位模式
+            // 是合法的 `T`。
+            let buf = unsafe {
+                core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
+            };
+            let _ = reader.read_all_async(buf).await?;
+            // SAFETY: 上一行已读满 `size_of::<T>()` 个字节，且 `T: PebbItem`。
+            let value = unsafe { slot.assume_init() };
+            let _ = writer
+                .write_all_async(core::slice::from_ref(&value))
+                .await?;
+        }
+        Result::Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -371,7 +655,7 @@ struct BlackholeState_ {
 /// use pebb_mq::{Blackhole, PageLayout, TrHibernator};
 ///
 /// let (writer, reader) =
-///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
+///     TrHibernator::<u8>::split(Blackhole::new(), PageLayout::new(1, 1));
 /// let _ = (writer, reader);
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -408,9 +692,11 @@ impl fmt::Display for Blackhole {
     }
 }
 
-impl TrHibernator for Blackhole {
+impl<T: Clone> TrHibernator<T> for Blackhole {
     type Error = Infallible;
-    type Page = [u8; 0];
+    type Page = [T; 0];
+    type Encoder = Blackhole;
+    type Decoder = Blackhole;
     type Writer = Blackhole;
     type Reader = Blackhole;
 
@@ -419,17 +705,58 @@ impl TrHibernator for Blackhole {
     }
 }
 
-impl TrHibernatorWrite for Blackhole {
+impl<T> TrHibernatorEncoder<T> for Blackhole {
+    type Error = Infallible;
+
+    async fn encode<'a, W, E>(&'a mut self, _data: &'a [T], _writer: &'a mut W) -> Result<(), E>
+    where
+        W: TrBuffWrite<u8> + 'a,
+        E: From<Self::Error>
+            + From<<W as TrBuffTryWrite<u8>>::Err>
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+        T: 'a,
+    {
+        Result::Ok(())
+    }
+}
+
+impl<T> TrHibernatorDecoder<T> for Blackhole {
+    type Error = Infallible;
+
+    async fn decode<'a, R, W, E>(
+        &'a mut self,
+        _reader: &'a mut R,
+        _skip: usize,
+        _count: usize,
+        _writer: &'a mut W,
+    ) -> Result<(), E>
+    where
+        R: TrBuffRead<u8> + 'a,
+        W: TrBuffWrite<T> + 'a,
+        E: From<Self::Error>
+            + From<<R as TrBuffTryRead<u8>>::Err>
+            + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
+            + From<<W as TrBuffTryWrite<T>>::Err>
+            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>,
+        T: 'a,
+    {
+        Result::Ok(())
+    }
+}
+
+impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
     type Error = Infallible;
 
     type WritePageAsync<'f>
         = future::Ready<Result<(), Self::Error>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
-    fn write_page_async<'f>(&'f mut self, page: PageNo, _data: &'f [u8]) -> Self::WritePageAsync<'f>
+    fn write_page_async<'f>(&'f mut self, page: PageNo, _data: &'f [T]) -> Self::WritePageAsync<'f>
     where
         Self: 'f,
+        T: 'f,
     {
         self.state_
             .end_
@@ -444,11 +771,13 @@ impl TrHibernatorWrite for Blackhole {
     type FlushAsync<'f>
         = future::Ready<Result<(), Self::Error>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
     where
         Self: 'f,
+        T: 'f,
     {
         future::ready(Result::Ok(()))
     }
@@ -461,26 +790,28 @@ impl TrHibernatorWrite for Blackhole {
     type CloseAsync<'f>
         = future::Ready<Result<(), Self::Error>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
     where
         Self: 'f,
+        T: 'f,
     {
         self.state_.closed_.store(true, Ordering::Release);
         future::ready(Result::Ok(()))
     }
 }
 
-// SAFETY: Blackhole 的读取永远返回错误（不返回 Page），不存在返回页对齐问题。
-unsafe impl TrHibernatorRead for Blackhole {
+impl<T: Clone> TrHibernatorRead<T> for Blackhole {
     type Error = Infallible;
-    type Page = [u8; 0];
+    type Page = [T; 0];
 
     type ReadPageAsync<'f>
         = future::Ready<SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
     where
-        Self: 'f;
+        Self: 'f,
+        T: 'f;
 
     fn read_page_async<'f>(
         &'f self,
@@ -490,6 +821,7 @@ unsafe impl TrHibernatorRead for Blackhole {
     ) -> Self::ReadPageAsync<'f>
     where
         Self: 'f,
+        T: 'f,
     {
         let end = self.state_.end_.load(Ordering::Acquire);
         let out = if page < end {

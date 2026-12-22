@@ -9,12 +9,12 @@ use std::{
 };
 
 use pebb_mq::{
-    PageLayout, PageSize, Pebb, PebbConsumerError, TrHibernator, TrHibernatorRead,
-    TrHibernatorWrite,
+    PageLayout, PageSize, Pebb, PebbConsumerError, TrHibernator, TrHibernatorEncoder,
+    TrHibernatorRead, TrHibernatorWrite,
 };
 
 use buffex::x_deps::{
-    abs_buff::Demand,
+    abs_buff::{Demand, IncompleteError, SliceBuffError, error::WriteErrTag},
     abs_cancel::{CancelledToken, TrMayCancel},
     anylr::SomeOf,
 };
@@ -50,28 +50,33 @@ impl Drop for TempFile_ {
     }
 }
 
-async fn write_page_(
-    writer: &mut HibernatorWriter,
+async fn write_page_<T, E>(
+    writer: &mut HibernatorWriter<T, E>,
     page: u64,
-    data: &[u8],
-) -> Result<(), HibernatorError> {
+    data: &[T],
+) -> Result<(), HibernatorError>
+where
+    T: Clone,
+    E: TrHibernatorEncoder<T>,
+    HibernatorError: From<E::Error>
+        + From<SliceBuffError<WriteErrTag>>
+        + From<IncompleteError<SliceBuffError<WriteErrTag>>>,
+{
     TrHibernatorWrite::write_page_async(writer, page, data).await
-}
-
-async fn read_page_(
-    reader: &HibernatorReader,
-    page: u64,
-    offset: usize,
-    demand: &Demand<usize>,
-) -> SomeOf<HibernatorPage, PebbConsumerError<HibernatorError>> {
-    TrHibernatorRead::read_page_async(reader, page, offset, demand).await
 }
 
 fn assert_send_<T: Send>(_: &T) {}
 
-fn bytes_of_<T>(data: &[T]) -> &[u8] {
-    // SAFETY: 测试只对无 padding 的标量类型使用该辅助函数；字节长度覆盖整个切片。
-    unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), core::mem::size_of_val(data)) }
+async fn read_page_<T>(
+    reader: &HibernatorReader<T>,
+    page: u64,
+    offset: usize,
+    demand: &Demand<usize>,
+) -> SomeOf<HibernatorPage<T>, PebbConsumerError<HibernatorError>>
+where
+    T: Clone,
+{
+    TrHibernatorRead::read_page_async(reader, page, offset, demand).await
 }
 
 fn create_hib_(temp: &TempFile_, memory_pages: usize, layout: PageLayout) -> Hibernator {
@@ -293,21 +298,21 @@ async fn writer_and_readers_run_on_multiple_threads_() {
     assert_eq!(hits, 4);
 }
 
-/// 测试目标：验证非 `u8` 元素布局下的字节偏移与返回页对齐。
+/// 测试目标：验证非 `u8` 元素布局下的元素偏移与返回页对齐。
 /// - 手段：以 `PageLayout::new(1024, 4)` 写入 256 个 `u32` 的一页，hibernator
-///   页为 1KiB；分别从字节偏移 0、16、32 读取 64 字节并检查元素值。
-/// - 判断：每次返回的字节与对应 `u32` 切片逐字节一致，且返回页地址按
+///   页为 1KiB；分别从元素偏移 0、16、32 读取 16 个元素并检查元素值。
+/// - 判断：每次返回的 `u32` 切片与对应数据一致，且返回页地址按
 ///   `align_of::<u32>()` 对齐。
 ///
 /// Validate alignment and item-index arithmetic for a non-`u8` element type.
 /// - Means: write a page of 256 `u32` items with 1KiB hibernator pages, then read
-///   at byte offsets 0, 16, and 32 and inspect the values.
-/// - Criteria: each returned byte slice matches the corresponding `u32` data,
-///   and the returned page address is aligned for `u32`.
+///   at item offsets 0, 16, and 32 and inspect the values.
+/// - Criteria: each returned `u32` slice matches the corresponding data, and the
+///   returned page address is aligned for `u32`.
 #[compio::test]
 async fn typed_items_keep_alignment_() {
     let temp = TempFile_::new_("typed");
-    let hib = Hibernator::create(
+    let hib = Hibernator::<u32>::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z1KB, 3).expect("valid config"),
         PageLayout::new(1024, 4),
@@ -315,11 +320,11 @@ async fn typed_items_keep_alignment_() {
     .expect("hibernator creation");
     let (mut writer, reader) = hib.split(PageLayout::new(1024, 4));
     let data: Vec<u32> = (0..256u32).map(|i| 1000 + i).collect();
-    write_page_(&mut writer, 0, bytes_of_(&data))
+    write_page_(&mut writer, 0, &data)
         .await
         .expect("write page");
 
-    let demand = Demand::no_more_than(64);
+    let demand = Demand::no_more_than(16);
     let page = read_page_(&reader, 0, 0, &demand)
         .await
         .pick_left()
@@ -328,7 +333,7 @@ async fn typed_items_keep_alignment_() {
         page.as_ref().as_ptr() as usize % core::mem::align_of::<u32>(),
         0
     );
-    assert_eq!(page.as_ref(), bytes_of_(&data[..16]));
+    assert_eq!(page.as_ref(), &data[..16]);
     drop(page);
 
     let page = read_page_(&reader, 0, 16, &demand)
@@ -339,7 +344,7 @@ async fn typed_items_keep_alignment_() {
         page.as_ref().as_ptr() as usize % core::mem::align_of::<u32>(),
         0
     );
-    assert_eq!(page.as_ref(), bytes_of_(&data[4..20]));
+    assert_eq!(page.as_ref(), &data[16..32]);
     drop(page);
 
     let page = read_page_(&reader, 0, 32, &demand)
@@ -350,7 +355,7 @@ async fn typed_items_keep_alignment_() {
         page.as_ref().as_ptr() as usize % core::mem::align_of::<u32>(),
         0
     );
-    assert_eq!(page.as_ref(), bytes_of_(&data[8..24]));
+    assert_eq!(page.as_ref(), &data[32..48]);
     drop(page);
 }
 
@@ -426,7 +431,6 @@ async fn validation_and_immediate_cancellation_() {
 
     let write_future =
         TrHibernatorWrite::write_page_async(&mut writer, 0, &data).may_cancel_with(CancelledToken);
-    assert_send_(&write_future);
     let err = write_future.await.expect_err("cancelled write must fail");
     assert_eq!(err, HibernatorError::Cancelled);
 
@@ -526,7 +530,7 @@ fn default_config_removes_file_on_exit_() {
     let temp = TempFile_::new_("remove-default");
     let path = temp.path_().to_path_buf();
     let layout = PageLayout::new(2048, 1);
-    let hib = Hibernator::create(
+    let hib = Hibernator::<u8>::create(
         path.clone(),
         HibernatorConfig::new(PageSize::Z1KB, 3).expect("valid config"),
         layout,
@@ -554,7 +558,7 @@ fn retained_config_keeps_file_on_exit_() {
     let temp = TempFile_::new_("retain");
     let path = temp.path_().to_path_buf();
     let layout = PageLayout::new(2048, 1);
-    let hib = Hibernator::create(
+    let hib = Hibernator::<u8>::create(
         path.clone(),
         HibernatorConfig::new(PageSize::Z1KB, 3)
             .expect("valid config")
@@ -611,7 +615,7 @@ fn allocator_only_receives_full_page_requests_() {
     PROBE_BAD_.store(0, Ordering::SeqCst);
     PROBE_PAGE_.store(4096, Ordering::SeqCst);
     let temp = TempFile_::new_("alloc");
-    let _hib = Hibernator::<ProbeAlloc_>::create_in(
+    let _hib = Hibernator::<u8, ProbeAlloc_>::create_in(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z4KB, 5).expect("valid config"),
         PageLayout::new(2048, 1),

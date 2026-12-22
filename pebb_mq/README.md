@@ -45,7 +45,7 @@ use pebb_mq::{PageLayout, PageSize, Pebb, PebbConfig};
 use pebb_hib_fs::{Hibernator, HibernatorConfig};
 
 let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB)?;
-let hib = Hibernator::create(
+let hib = Hibernator::<u8>::create(
     "/path/to/pebb.bin",
     HibernatorConfig::new(PageSize::Z4KB, 8)?,
     layout,
@@ -87,24 +87,32 @@ let (mut writer, mut reader) = pebb.split()?;
 
 ## Hibernator 接口
 
-hibernator 只处理字节页，不针对元素类型 `T` 泛化；`[T] <-> [u8]` 的换算由
-`Pebb<T>` 完成。
+hibernator 对元素类型 `T` 泛型；`Pebb<T>` 只要求 `T: Clone`。元素到字节的转换由
+hibernator 的关联 encoder/decoder 负责：
 
 - `PageLayout { bytes, align }`：一个上游 PEBB 页的数据字节数与元素对齐要求。
   `PageLayout::for_pebb::<T>(PageSize)` 按 PEBB 页大小计算该布局。
-- `TrHibernator`：`split(self, PageLayout) -> (Writer, Reader)`。`Writer` 由
-  producer 独占，`Reader` 可被多个 reader 共享；`Page: AsRef<[u8]>`。
-- `TrHibernatorWrite`：
-  - `write_page_async(page, &[u8])` 写入整页，数据长度必须等于 `PageLayout::bytes()`；
+- `TrHibernator<T>`：`split(self, PageLayout) -> (Writer, Reader)`，并带有关联类型
+  `Encoder: TrHibernatorEncoder<T>` / `Decoder: TrHibernatorDecoder<T>`。`Writer`
+  由 producer 独占，`Reader` 可被多个 reader 共享；`Page: AsRef<[T]>`。
+- `TrHibernatorWrite<T>`：
+  - `write_page_async(page, &[T])` 写入整页，数据长度必须等于上游页元素容量；
   - 写入页号必须按 PEBB 页号递增，取消后调用方会用同一页号重试整页；
   - `try_flush` / `flush_async`、`close` / `close_async`。
-- `TrHibernatorRead`（`unsafe trait`）：
-  - `read_page_async(page, byte_offset, &Demand<usize>)`：offset 与 demand 均为
-    字节单位，返回从 `byte_offset` 开始的连续字节；
-  - 返回页的字节起点必须满足 `PageLayout::align`，并在请求范围内提供足够字节；
+- `TrHibernatorRead<T>`：
+  - `read_page_async(page, offset, &Demand<usize>)`：offset 与 demand 均为元素单位；
+  - 返回页中的元素已经由 decoder 构造成合法 `T`；
   - `set_retain_floor(floor)` 是保留提示，不是强制删除命令。
-- `Blackhole`：丢弃页数据的 hibernator 实现，用于不需要冷数据的场景。
+- `TrHibernatorEncoder<T>`：把 `&[T]` 写进 `TrBuffWrite<u8>`；`fixed_stride()` 返回
+  `Some(stride)` 表示等长编码，`None` 表示变长编码。
+- `TrHibernatorDecoder<T>`：从 `TrBuffRead<u8>` 读取，跳过 `skip` 个元素，再把随后
+  `count` 个元素写入 `TrBuffWrite<T>`；输出 `T` 通常直接写进 hibernator 的读缓存页。
+- `MemoryEncoder<T>` / `MemoryDecoder<T>`：默认的原始内存 codec，仅在 `T: PebbItem`
+  时实现。`PebbItem` 是 `unsafe trait`，要求 `T: Copy + 'static`、无 padding、无指针/
+  Drop、任意位模式合法；自定义 codec 不受该契约限制。
+- `Blackhole`：丢弃页数据的 hibernator 实现，对所有 `T: Clone` 可用。
 
-元素类型 `T` 必须实现 `PebbItem`。该 `unsafe trait` 要求 `T: Copy + 'static`，
-无 padding、无指针/引用/Drop，且任意位模式都是合法值。`Pebb` 用该契约在冷页
-返回时把字节重解释为 `&[T]`。零大小元素在构造时返回 `PebbConfigError::ZeroSizedItem`。
+`Pebb<T>` 自身的零大小元素在构造时返回 `PebbConfigError::ZeroSizedItem`。
+
+`PebbSegmRef` 的 `TrSegmRef::move_items_to` 对广播页执行克隆而不是把元素从共享页帧中
+移走：这样 `T: Clone` 但非 `Copy` 的元素不会与页帧回收时对原始元素的 drop 重复释放。

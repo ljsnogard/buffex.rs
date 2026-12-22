@@ -28,7 +28,6 @@ use super::{
     config_::{PebbConfig, PebbConfigError, validate_page_size_},
     error_::PebbConsumerError,
     hib_::{Blackhole, PageLayout, TrHibernator, TrHibernatorRead},
-    item_::PebbItem,
     page_::{
         AttachError, FREE_PAGE_, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED,
         STATE_EVICTING, STATE_MASK, STATE_SEALED, STATE_WRITING, init_new_page_header_,
@@ -111,7 +110,7 @@ pub(crate) enum PageClass<T> {
 
 pub(crate) struct CoreState<T>
 where
-    T: PebbItem,
+    T: Clone,
 {
     frames_head_: Option<NonNull<PageHeader>>,
     frame_count_: usize,
@@ -140,7 +139,7 @@ where
 
 impl<T> CoreState<T>
 where
-    T: PebbItem,
+    T: Clone,
 {
     fn new_(config: PebbConfig) -> Self {
         CoreState {
@@ -882,8 +881,8 @@ where
 /// ```
 pub struct Pebb<T = u8, H = Blackhole, A = Global>
 where
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     hib_writer_: UnsafeCell<H::Writer>,
@@ -923,8 +922,8 @@ where
 
 impl<T, H> Pebb<T, H, Global>
 where
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
 {
     /// 用全局分配器构造 PEBB。
     ///
@@ -947,8 +946,8 @@ where
 
 impl<T, H, A> Pebb<T, H, A>
 where
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     /// 用指定分配器构造 PEBB。
@@ -1406,8 +1405,8 @@ where
 
 impl<T, H, A> Drop for Pebb<T, H, A>
 where
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -1443,8 +1442,8 @@ where
 // 只有显式实现 Send/Sync，避免裸页帧指针被误认为自动线程安全。
 unsafe impl<T, H, A> Send for Pebb<T, H, A>
 where
-    T: PebbItem + Send + Sync,
-    H: TrHibernator,
+    T: Clone + Send + Sync,
+    H: TrHibernator<T>,
     H::Writer: Send,
     H::Reader: Send,
     A: Allocator + Send + Sync,
@@ -1453,8 +1452,8 @@ where
 
 unsafe impl<T, H, A> Sync for Pebb<T, H, A>
 where
-    T: PebbItem + Send + Sync,
-    H: TrHibernator,
+    T: Clone + Send + Sync,
+    H: TrHibernator<T>,
     H::Writer: Send,
     H::Reader: Send + Sync,
     A: Allocator + Send + Sync,

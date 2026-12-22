@@ -20,9 +20,9 @@ use pebb_hib_fs::{Hibernator, HibernatorConfig};
 type TestPebb_ = Pebb<u8, Hibernator, Global>;
 type TestWriter_<'a> = PebbWriter<&'a TestPebb_, u8, Hibernator, Global>;
 type TestReader_<'a> = PebbReader<&'a TestPebb_, u8, Hibernator, Global>;
-type TestPebbU32_ = Pebb<u32, Hibernator, Global>;
-type TestWriterU32_<'a> = PebbWriter<&'a TestPebbU32_, u32, Hibernator, Global>;
-type TestReaderU32_<'a> = PebbReader<&'a TestPebbU32_, u32, Hibernator, Global>;
+type TestPebbU32_ = Pebb<u32, Hibernator<u32>, Global>;
+type TestWriterU32_<'a> = PebbWriter<&'a TestPebbU32_, u32, Hibernator<u32>, Global>;
+type TestReaderU32_<'a> = PebbReader<&'a TestPebbU32_, u32, Hibernator<u32>, Global>;
 
 static NEXT_ID_: AtomicU64 = AtomicU64::new(0);
 
@@ -369,7 +369,7 @@ async fn typed_u32_pebb_cold_path_roundtrips_() {
         .expect("valid page count")
         .with_high_water(1)
         .expect("valid high water mark");
-    let mut pebb = Pebb::<u32, Hibernator>::new(config, hib).expect("PEBB creation");
+    let mut pebb = Pebb::<u32, Hibernator<u32>>::new(config, hib).expect("PEBB creation");
     let (mut writer, mut reader) = pebb.split().expect("PEBB split");
     let data: Vec<u32> = (0..2000u32)
         .map(|value| value.wrapping_mul(2_654_435_761).rotate_left(7))

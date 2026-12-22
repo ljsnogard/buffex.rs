@@ -7,18 +7,22 @@
 //! reader/writer；`first_segm_*` / `take_segm_*` 产生的子段只更新父段的
 //! 内部偏移。
 
-use core::{borrow::Borrow, mem::MaybeUninit, pin::Pin};
+use core::{
+    borrow::{Borrow, BorrowMut},
+    mem::MaybeUninit,
+    pin::Pin,
+};
 
 use alloc::alloc::Allocator;
 
 use abs_buff::{
     Demand,
     buffer::{SegmMut, SegmReclaim, SegmRef, TrSegmMut, TrSegmRef, TrSegmView},
+    convert::IntoSegmMut,
 };
 
 use super::{
-    hib_::TrHibernator, item_::PebbItem, page_::PageHandle, reader_::PebbReader, state_::Pebb,
-    writer_::PebbWriter,
+    hib_::TrHibernator, page_::PageHandle, reader_::PebbReader, state_::Pebb, writer_::PebbWriter,
 };
 
 fn non_empty_slice<T>(s: &&[T]) -> bool {
@@ -27,7 +31,7 @@ fn non_empty_slice<T>(s: &&[T]) -> bool {
 
 enum PageSource<'a, T, P>
 where
-    P: AsRef<[u8]>,
+    P: AsRef<[T]>,
 {
     Borrowed(&'a [T]),
     Owned { page_: P, len_: usize },
@@ -35,35 +39,29 @@ where
 
 impl<'a, T, P> PageSource<'a, T, P>
 where
-    P: AsRef<[u8]>,
-    T: PebbItem,
+    P: AsRef<[T]>,
+    T: Clone,
 {
     fn as_slice_(&self) -> &[T] {
         match self {
             PageSource::Borrowed(s) => s,
             PageSource::Owned { page_, len_ } => {
-                let bytes = page_.as_ref();
-                let size = core::mem::size_of::<T>();
-                let needed = len_.checked_mul(size).unwrap_or(usize::MAX);
+                let items = page_.as_ref();
                 debug_assert!(
-                    needed <= bytes.len(),
-                    "hibernator page did not provide enough bytes for the requested items"
+                    *len_ <= items.len(),
+                    "hibernator page did not provide enough items for the request"
                 );
-                debug_assert_eq!(
-                    bytes.as_ptr() as usize % core::mem::align_of::<T>(),
-                    0,
-                    "hibernator page must satisfy the upstream PageLayout alignment"
-                );
-                // SAFETY: `PebbItem` 保证任意位模式都是合法 `T`；`TrHibernatorRead`
-                // 保证 `Page` 起点满足 `align_of::<T>()` 且在请求范围内提供足够
-                // 字节；`Pebb` 在构造本段时已按实际字节长度截断 item 数。
-                unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), *len_) }
+                &items[..core::cmp::min(*len_, items.len())]
             }
         }
     }
 }
 
 /// PEBB 读段：hot 页切片或 hibernator 冷页返回的页数据。
+///
+/// 由于同一页会被多个 reader 共享，`TrSegmRef::move_items_to` 对本类型执行
+/// 克隆而不是从页帧中移出元素；`T: Clone` 的非 `Copy` 元素也不会与页帧回收
+/// 产生重复释放。
 ///
 /// # Examples
 ///
@@ -91,8 +89,8 @@ where
 pub struct PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     src_: PageSource<'a, T, H::Page>,
@@ -104,8 +102,8 @@ where
 impl<'a, S, T, H, A> PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     pub(crate) fn new_hot_(slice: &'a [T], reader: &'a mut PebbReader<S, T, H, A>) -> Self {
@@ -141,8 +139,8 @@ where
 impl<'a, S, T, H, A> Drop for PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -157,8 +155,8 @@ where
 impl<'a, S, T, H, A> TrSegmView for PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type SlicesIter<'f>
@@ -186,8 +184,8 @@ where
 impl<'a, S, T, H, A> TrSegmRef<'a, T> for PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type Reclaim<'f>
@@ -223,6 +221,32 @@ where
         let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
         Option::Some(SegmRef::new(&slice[..take], reclaim))
     }
+
+    /// 从 broadcast 页复制元素到 `target`。
+    ///
+    /// PEBB 的同一页会被多个 reader 共享，不能把底层 `T` 从页帧中 move 走；
+    /// 因此这里按 `T: Clone` 克隆到目标段，并只推进本 reader 自己的游标。这样
+    /// 非 `Copy` 的 `T` 也不会与页帧回收时对原始元素的 drop 形成重复释放。
+    fn move_items_to<'f, 't>(&'f mut self, target: impl IntoSegmMut<'t, T>) -> usize
+    where
+        T: 't,
+    {
+        let mut target = target.into_segm_mut();
+        let mut cloned = 0usize;
+        while let Option::Some(mut dst) = target.borrow_mut().first_segm_mut() {
+            let source = &self.src_.as_slice_()[self.offset_..];
+            if source.is_empty() {
+                break;
+            }
+            let count = dst.clone_items_from_buff(source);
+            if count == 0 {
+                break;
+            }
+            self.offset_ = self.offset_.saturating_add(count);
+            cloned = cloned.saturating_add(count);
+        }
+        cloned
+    }
 }
 
 /// PEBB 写段：当前尾页的一段未初始化槽位。
@@ -246,8 +270,8 @@ where
 pub struct PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     src_: &'a mut [MaybeUninit<T>],
@@ -262,8 +286,8 @@ where
 impl<'a, S, T, H, A> PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     pub(crate) fn new_(
@@ -288,8 +312,8 @@ where
 impl<'a, S, T, H, A> Drop for PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -300,8 +324,8 @@ where
 impl<'a, S, T, H, A> TrSegmView for PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type SlicesIter<'f>
@@ -332,8 +356,8 @@ where
 impl<'a, S, T, H, A> TrSegmMut<'a, T> for PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type Reclaim<'f>

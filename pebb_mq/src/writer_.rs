@@ -16,7 +16,6 @@ use anylr::SomeOf;
 use super::{
     error_::PebbProducerError,
     hib_::{TrHibernator, TrHibernatorWrite},
-    item_::PebbItem,
     page_::{PageHandle, PageNo, STATE_SEALED, STATE_WRITING},
     park_::ParkAsync,
     segm_::PebbSegmMut,
@@ -51,8 +50,8 @@ type WriterMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 pub struct PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     shared_: S,
@@ -62,8 +61,8 @@ where
 impl<S, T, H, A> PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     pub(crate) fn new_(shared: S) -> Self {
@@ -304,8 +303,8 @@ where
 impl<S, T, H, A> Drop for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -343,13 +342,12 @@ async fn drive_eviction_async<S, T, H, A, K>(
 ) -> Result<(), PebbProducerError<H::Error>>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
     K: TrCancellationToken,
 {
     let cap = writer.shared_ref_().items_per_page_();
-    let page_bytes = cap.saturating_mul(core::mem::size_of::<T>());
     loop {
         if cancel.is_cancelled() {
             return Result::Err(PebbProducerError::Cancelled);
@@ -369,9 +367,9 @@ where
             );
             return Result::Err(PebbProducerError::Stuffed);
         };
-        // SAFETY: 完整 SEALED 页内容不可变，且仍由页帧持有；写端唯一。
-        let data =
-            unsafe { slice::from_raw_parts(page_handle.data_.as_ptr().cast::<u8>(), page_bytes) };
+        // SAFETY: 完整 SEALED 页已经写满 `cap` 个元素且内容不可变，仍由页帧
+        // 持有；写端唯一，不与写者并发。
+        let data = unsafe { slice::from_raw_parts(page_handle.data_.as_ptr(), cap) };
         let out = {
             let pebb = writer.shared_ref_();
             // SAFETY: `PebbWriter` 是唯一写者句柄，当前调用持有 `&mut self`。
@@ -399,9 +397,9 @@ where
     }
 
     if handle.page_ >= writer.shared_ref_().persisted_through_() {
-        // SAFETY: EVICTING 页已写满且内容不可变；该页由 producer 的淘汰
-        // 状态钉住，直到写入成功后才可能进入回收流程。
-        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr().cast::<u8>(), page_bytes) };
+        // SAFETY: EVICTING 页已写满 `cap` 个元素且内容不可变；该页由 producer
+        // 的淘汰状态钉住，直到写入成功后才可能进入回收流程。
+        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
         let out = {
             let pebb = writer.shared_ref_();
             // SAFETY: `PebbWriter` 是唯一写者句柄，当前调用持有 `&mut self`。
@@ -444,8 +442,8 @@ async fn pebb_write_async<'f, S, T, H, A, K>(
 ) -> SomeOf<PebbSegmMut<'f, S, T, H, A>, PebbProducerError<H::Error>>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
     K: TrCancellationToken,
 {
@@ -499,8 +497,8 @@ async fn pebb_flush_async<'f, S, T, H, A, K>(
 ) -> Result<(), PebbProducerError<H::Error>>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
     K: TrCancellationToken,
 {
@@ -541,8 +539,8 @@ async fn pebb_close_async<'f, S, T, H, A, K>(
 ) -> Result<(), PebbProducerError<H::Error>>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
     K: TrCancellationToken,
 {
@@ -581,8 +579,8 @@ where
 impl<S, T, H, A> TrBuffTryWrite<T> for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type SegmMut<'f>
@@ -600,8 +598,8 @@ where
 impl<S, T, H, A> TrBuffWrite<T> for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type WriteAsync<'f>
@@ -617,8 +615,8 @@ where
 impl<S, T, H, A> TrProducerState for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     /// 返回当前无需等待即可继续写入的容量提示，以及是否所有 reader 已关闭。
@@ -631,8 +629,8 @@ where
 impl<S, T, H, A> TrBuffTryFlush<T> for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     fn try_flush(&mut self) -> Result<(), Self::Err> {
@@ -661,8 +659,8 @@ where
 impl<S, T, H, A> TrBuffFlush<T> for PebbWriter<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: PebbItem,
-    H: TrHibernator,
+    T: Clone,
+    H: TrHibernator<T>,
     A: Allocator + Send,
 {
     type FlushAsync<'f>

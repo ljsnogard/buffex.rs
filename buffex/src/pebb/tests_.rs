@@ -841,6 +841,60 @@ fn wait_queue_filters_by_key_across_batches_() {
     drop(futures);
 }
 
+/// 验证已登记 wait future 再次 poll 时会同步新 waker，并能识别已被摘链的节点。
+/// - 手段：用一个 `WaitQueue` 与 `ParkAsync` 构造等待 future，准备两个独立计数
+///   Waker A、B；先用 A poll 到 Pending，再用 B 再次 poll；调用 `wake_all_` 后
+///   再用 A poll 一次。
+/// - 判断：`wake_all_` 只唤醒 B（B 计数增加且 A 仍为 0）；节点被摘下后再次
+///   poll 返回 `Ready(false)`，不会把已摘链节点继续当作挂起。
+///
+/// Verify that a registered wait future refreshes its waker on a new poll and
+/// detects a node that has already been unlinked.
+/// - Means: build a parked future with a WaitQueue and ParkAsync, prepare two
+///   independent counting wakers A and B; poll once with A to reach Pending,
+///   poll again with B, call wake_all_, then poll once more with A.
+/// - Criteria: wake_all_ wakes only B (B's count rises while A's remains 0),
+///   and polling after the node is removed returns Ready(false) instead of
+///   treating the unlinked node as still parked.
+#[test]
+fn wait_queue_refreshes_registered_waker_and_detects_unlinked_() {
+    let epoch = AtomicU64::new(0);
+    let queue = super::park_::WaitQueue::new();
+    let counter_a = std::sync::Arc::new(CountingWake_ {
+        count_: AtomicUsize::new(0),
+    });
+    let counter_b = std::sync::Arc::new(CountingWake_ {
+        count_: AtomicUsize::new(0),
+    });
+    let waker_a = Waker::from(counter_a.clone());
+    let waker_b = Waker::from(counter_b.clone());
+    let mut cx_a = Context::from_waker(&waker_a);
+    let mut cx_b = Context::from_waker(&waker_b);
+    let mut future = pin!(ParkAsync::new_(&epoch, &queue, 0, 0).into_future());
+
+    assert!(matches!(future.as_mut().poll(&mut cx_a), Poll::Pending));
+    assert!(matches!(future.as_mut().poll(&mut cx_b), Poll::Pending));
+    assert_eq!(counter_a.count_.load(Ordering::SeqCst), 0);
+    assert_eq!(counter_b.count_.load(Ordering::SeqCst), 0);
+
+    queue.wake_all_();
+    assert_eq!(
+        counter_a.count_.load(Ordering::SeqCst),
+        0,
+        "the stale waker must not be used after the refresh"
+    );
+    assert_eq!(
+        counter_b.count_.load(Ordering::SeqCst),
+        1,
+        "the refreshed waker must be used"
+    );
+
+    assert!(matches!(
+        future.as_mut().poll(&mut cx_a),
+        Poll::Ready(false)
+    ));
+}
+
 /// 验证页头状态字在 reader 计数满或页处于 `EVICTING` 时拒绝登记。
 /// - 手段：在栈上构造页头，把 gate 分别设为“已满”和 `EVICTING`，直接调用
 ///   `PageHandle::try_attach_reader_`。

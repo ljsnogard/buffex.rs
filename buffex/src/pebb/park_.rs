@@ -12,6 +12,8 @@
 //! 等待节点内嵌在 [`ParkFuture`] 中，节点地址由 `Pin` 保证稳定；队列本身只
 //! 保存侵入式单链表的头指针，不向分配器申请任何小块内存。队列锁只覆盖链表
 //! 节点的挂入/摘除，`Waker::wake` 一律放到锁外执行。
+//! 已登记的 future 再次 poll 时会在队列锁内确认节点仍挂链，并同步当前
+//! `Waker`；节点被 `wake_where_` 摘下后通过 `linked_` 标记识别，避免误判。
 //!
 //! 注：`atomic_sync` 的 CooperativeRwLock Arena 版本只把 Arena 节点池作为
 //! 读写锁内部实现对外暴露，没有公开可复用的通用等待队列类型；本实现沿用
@@ -42,6 +44,8 @@ struct WaitNode_ {
     next_: AtomicPtr<WaitNode_>,
     key_: u64,
     waker_: Option<Waker>,
+    /// 当前是否仍在队列链表中；只在队列锁内读写。
+    linked_: bool,
 }
 
 impl WaitNode_ {
@@ -50,6 +54,7 @@ impl WaitNode_ {
             next_: AtomicPtr::new(core::ptr::null_mut()),
             key_: 0,
             waker_: Option::None,
+            linked_: false,
         }
     }
 }
@@ -93,6 +98,7 @@ impl WaitQueue {
                 (*node.as_ptr()).next_.store(old, Ordering::Relaxed);
                 (*node.as_ptr()).key_ = key_;
                 (*node.as_ptr()).waker_ = Option::Some(waker);
+                (*node.as_ptr()).linked_ = true;
                 inner.head_.store(node.as_ptr(), Ordering::Relaxed);
             }
         });
@@ -104,6 +110,9 @@ impl WaitQueue {
             // SAFETY: 同 `register_`；这里只在锁内比较/修改裸指针链接。
             unsafe {
                 let target = node.as_ptr();
+                if !(*target).linked_ {
+                    return Option::None;
+                }
                 let mut prev: *mut WaitNode_ = core::ptr::null_mut();
                 let mut cur = inner.head_.load(Ordering::Relaxed);
                 while !cur.is_null() {
@@ -115,12 +124,40 @@ impl WaitQueue {
                             (*prev).next_.store(next, Ordering::Relaxed);
                         }
                         (*cur).next_.store(core::ptr::null_mut(), Ordering::Relaxed);
+                        (*cur).linked_ = false;
                         return (*cur).waker_.take();
                     }
                     prev = cur;
                     cur = (*cur).next_.load(Ordering::Relaxed);
                 }
                 Option::None
+            }
+        })
+    }
+
+    /// 刷新仍挂链节点的 waker，并在锁内确认节点是否仍在队列。
+    ///
+    /// 返回 [`WakerRefresh_::Gone`] 表示节点已被 `wake_where_` 摘链；返回
+    /// [`WakerRefresh_::Kept`] 时节点保持挂链，携带被替换的旧 waker（由调用方
+    /// 在锁外 drop）。
+    fn refresh_waker_(&self, node: core::ptr::NonNull<WaitNode_>, waker: &Waker) -> WakerRefresh_ {
+        self.with_inner_(|_inner| {
+            // SAFETY: `node` 指向已 pin 的 `ParkFuture` 内嵌节点；队列锁串行化
+            // 对挂链标记与节点字段的访问。
+            unsafe {
+                let cur = node.as_ptr();
+                if !(*cur).linked_ {
+                    return WakerRefresh_::Gone;
+                }
+                let old = match (*cur).waker_.as_ref() {
+                    Option::Some(stored) if stored.will_wake(waker) => Option::None,
+                    Option::Some(_) => (*cur).waker_.replace(waker.clone()),
+                    Option::None => {
+                        (*cur).waker_ = Option::Some(waker.clone());
+                        Option::None
+                    }
+                };
+                WakerRefresh_::Kept(old)
             }
         })
     }
@@ -154,6 +191,7 @@ impl WaitQueue {
                                 (*prev).next_.store(next, Ordering::Relaxed);
                             }
                             (*cur).next_.store(core::ptr::null_mut(), Ordering::Relaxed);
+                            (*cur).linked_ = false;
                             batch[count] = (*cur).waker_.take();
                             count += 1;
                         } else {
@@ -171,6 +209,14 @@ impl WaitQueue {
             }
         }
     }
+}
+
+/// [`WaitQueue::refresh_waker_`] 的结果。
+enum WakerRefresh_ {
+    /// 节点已经不在队列中（已被唤醒摘链）。
+    Gone,
+    /// 节点仍在队列中；携带被替换的旧 waker，需在锁外 drop。
+    Kept(Option<Waker>),
 }
 
 /// 在 `epoch` 不变的情况下挂起当前任务；被唤醒或取消时返回。
@@ -331,25 +377,37 @@ where
             }
         }
 
-        if !this.registered_ {
-            if this.epoch_changed_() {
-                return Poll::Ready(false);
+        if this.registered_ {
+            let node = core::ptr::NonNull::from(&mut this.node_);
+            match this.waits_.refresh_waker_(node, cx.waker()) {
+                WakerRefresh_::Gone => {
+                    this.registered_ = false;
+                    return Poll::Ready(false);
+                }
+                WakerRefresh_::Kept(old_waker) => {
+                    drop(old_waker);
+                }
             }
-            if this.is_cancelled_() {
-                return Poll::Ready(true);
-            }
-            let waker = cx.waker().clone();
-            this.register_(waker);
+            return Poll::Pending;
+        }
 
-            // 登记期间事件/取消可能已经发生，必须复检。
-            if this.epoch_changed_() {
-                this.unregister_();
-                return Poll::Ready(false);
-            }
-            if this.is_cancelled_() {
-                this.unregister_();
-                return Poll::Ready(true);
-            }
+        if this.epoch_changed_() {
+            return Poll::Ready(false);
+        }
+        if this.is_cancelled_() {
+            return Poll::Ready(true);
+        }
+        let waker = cx.waker().clone();
+        this.register_(waker);
+
+        // 登记期间事件/取消可能已经发生，必须复检。
+        if this.epoch_changed_() {
+            this.unregister_();
+            return Poll::Ready(false);
+        }
+        if this.is_cancelled_() {
+            this.unregister_();
+            return Poll::Ready(true);
         }
 
         Poll::Pending

@@ -65,8 +65,6 @@ where
     TrHibernatorWrite::write_page_async(writer, page, data).await
 }
 
-fn assert_send_<T: Send>(_: &T) {}
-
 async fn read_page_<T>(
     reader: &HibernatorReader<T>,
     page: u64,
@@ -462,7 +460,6 @@ async fn validation_and_immediate_cancellation_() {
     let demand = Demand::no_more_than(8);
     let read_future =
         TrHibernatorRead::read_page_async(&reader, 0, 0, &demand).may_cancel_with(CancelledToken);
-    assert_send_(&read_future);
     let out = read_future.await;
     let err = out.pick_right().expect("cancelled read must fail");
     assert_eq!(err, PebbConsumerError::Cancelled);

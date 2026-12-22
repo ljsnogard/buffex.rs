@@ -21,7 +21,7 @@ use buffex::x_deps::{
         error::WriteErrTag,
     },
     abs_cancel,
-    abs_cancel::TrCancellationToken,
+    abs_cancel::{TrCancellationToken, TrMayCancel},
     anylr::SomeOf,
     gen_mcf2::gen_may_cancel_future,
 };
@@ -1023,15 +1023,14 @@ where
 {
     type Error = HibernatorError;
 
-    type WritePageAsync<'f>
-        = HibernatorWritePageAsync<'f, 'f, T, E>
+    fn write_page_async<'f>(
+        &'f mut self,
+        page: PageNo,
+        data: &'f [T],
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f;
-
-    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [T]) -> Self::WritePageAsync<'f>
-    where
-        Self: 'f,
+        Self::Error: 'f,
         T: 'f,
     {
         HibernatorWritePageAsync::new(self, page, data)
@@ -1041,15 +1040,12 @@ where
         Result::Ok(())
     }
 
-    type FlushAsync<'f>
-        = HibernatorFlushAsync<'f, 'f, T, E>
+    fn flush_async<'f>(
+        &'f mut self,
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f;
-
-    fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
-    where
-        Self: 'f,
+        Self::Error: 'f,
         T: 'f,
     {
         HibernatorFlushAsync::new(self)
@@ -1063,15 +1059,12 @@ where
         Result::Ok(())
     }
 
-    type CloseAsync<'f>
-        = HibernatorCloseAsync<'f, 'f, T, E>
+    fn close_async<'f>(
+        &'f mut self,
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f;
-
-    fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
-    where
-        Self: 'f,
+        Self::Error: 'f,
         T: 'f,
     {
         HibernatorCloseAsync::new(self)
@@ -1230,20 +1223,16 @@ where
     type Error = HibernatorError;
     type Page = HibernatorPage<T>;
 
-    type ReadPageAsync<'f>
-        = HibernatorReadPageAsync<'f, 'f, T>
-    where
-        Self: 'f,
-        T: 'f;
-
     fn read_page_async<'f>(
         &'f self,
         page: PageNo,
         offset: usize,
         demand: &'f Demand<usize>,
-    ) -> Self::ReadPageAsync<'f>
+    ) -> impl TrMayCancel<'f, MayCancelOutput = SomeOf<Self::Page, PebbConsumerError<Self::Error>>> + 'f
     where
         Self: 'f,
+        Self::Error: 'f,
+        Self::Page: 'f,
         T: 'f,
     {
         HibernatorReadPageAsync::new(self, page, offset, demand)

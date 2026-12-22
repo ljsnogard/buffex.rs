@@ -90,6 +90,9 @@ let (mut writer, mut reader) = pebb.split()?;
 hibernator 对元素类型 `T` 泛型；`Pebb<T>` 只要求 `T: Clone`。元素到字节的转换由
 hibernator 的关联 encoder/decoder 负责：
 
+- 读写 trait 与 codec trait 的异步方法都以 RPITIT 返回 `impl TrMayCancel`：
+  直接 `.await` 是不附加取消令牌的路径，`.may_cancel_with(token).await` 是可选
+  取消路径。
 - `PageLayout { bytes, align }`：一个上游 PEBB 页的数据字节数与元素对齐要求。
   `PageLayout::for_pebb::<T>(PageSize)` 按 PEBB 页大小计算该布局。
 - `TrHibernator<T>`：`split(self, PageLayout) -> (Writer, Reader)`，并带有关联类型
@@ -104,13 +107,19 @@ hibernator 的关联 encoder/decoder 负责：
   - 返回页中的元素已经由 decoder 构造成合法 `T`；
   - `set_retain_floor(floor)` 是保留提示，不是强制删除命令。
 - `TrHibernatorEncoder<T>`：把 `&[T]` 写进 `TrBuffWrite<u8>`；`fixed_stride()` 返回
-  `Some(stride)` 表示等长编码，`None` 表示变长编码。
+  `Some(stride)` 表示等长编码，`None` 表示变长编码。`encode` 返回
+  `impl TrMayCancel<MayCancelOutput = Result<(), E>>`。
 - `TrHibernatorDecoder<T>`：从 `TrBuffRead<u8>` 读取，跳过 `skip` 个元素，再把随后
   `count` 个元素写入 `TrBuffWrite<T>`；输出 `T` 通常直接写进 hibernator 的读缓存页。
+  `decode` 同样返回 `impl TrMayCancel<MayCancelOutput = Result<(), E>>`。
 - `MemoryEncoder<T>` / `MemoryDecoder<T>`：默认的原始内存 codec，仅在 `T: PebbItem`
   时实现。`PebbItem` 是 `unsafe trait`，要求 `T: Copy + 'static`、无 padding、无指针/
   Drop、任意位模式合法；自定义 codec 不受该契约限制。
 - `Blackhole`：丢弃页数据的 hibernator 实现，对所有 `T: Clone` 可用。
+
+自定义 codec 的异步方法通常用 `gen_may_cancel_future` 生成具名的 `Async` 类型，
+并在内部每个设备 `await` 上传入 `cancel.child_token()`；无需异步设备的实现可以直接
+返回 `core::future::ready(...)`。对应方法通过 RPITIT 暴露 `impl TrMayCancel`。
 
 `Pebb<T>` 自身的零大小元素在构造时返回 `PebbConfigError::ZeroSizedItem`。
 

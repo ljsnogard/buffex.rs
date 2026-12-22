@@ -31,9 +31,10 @@ use alloc::sync::Arc;
 
 use abs_buff::{
     Demand, IncompleteError, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
+    gen_may_cancel_future,
     x_deps::{abs_cancel, anylr},
 };
-use abs_cancel::TrMayCancel;
+use abs_cancel::{TrCancellationToken, TrMayCancel};
 use anylr::SomeOf;
 
 use super::{
@@ -171,6 +172,10 @@ impl fmt::Display for PageLayout {
 ///
 /// 错误类型 `E` 由调用方选定。实现通常只需要把自身错误、设备错误以及
 /// [`IncompleteError`] 转成 `E`。
+///
+/// 异步实现可以用 `abs_buff::gen_may_cancel_future` 生成具名的 `Async` 类型，
+/// 并在内部每个设备 `await` 上调用 `.may_cancel_with(cancel.child_token())`；
+/// 无需异步设备的实现可以直接返回 `core::future::ready(...)`。
 pub trait TrHibernatorEncoder<T> {
     /// 编码器自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
@@ -196,14 +201,21 @@ pub trait TrHibernatorEncoder<T> {
 
     /// 把 `data` 中的完整元素编码后写入 `writer`。
     ///
-    /// 取消由 future drop 传播；实现不得在把半个元素提交给上层可见位置后才
-    /// 返回成功。默认内存 codec 使用内存切片设备，立刻就绪且天然可取消。
-    async fn encode<'a, W, E>(&'a mut self, data: &'a [T], writer: &'a mut W) -> Result<(), E>
+    /// 返回的 future 实现 [`TrMayCancel`]：直接 `.await` 表示不附加取消令牌，
+    /// `.may_cancel_with(token).await` 表示选择取消路径。实现内部应把令牌继续
+    /// 传给异步设备操作。实现不得在把半个元素提交给上层可见位置后才返回成功。
+    fn encode<'a, W, E>(
+        &'a mut self,
+        data: &'a [T],
+        writer: &'a mut W,
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         W: TrBuffWrite<u8> + 'a,
         E: From<Self::Error>
             + From<<W as TrBuffTryWrite<u8>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+            + 'a,
         T: 'a;
 }
 
@@ -218,6 +230,10 @@ pub trait TrHibernatorEncoder<T> {
 ///
 /// 错误类型 `E` 由调用方选定；实现通常需要把自身错误、输入/输出设备错误以及
 /// [`IncompleteError`] 转成 `E`。
+///
+/// 异步实现可以用 `abs_buff::gen_may_cancel_future` 生成具名的 `Async` 类型，
+/// 并在内部每个设备 `await` 上调用 `.may_cancel_with(cancel.child_token())`；
+/// 无需异步设备的实现可以直接返回 `core::future::ready(...)`。
 pub trait TrHibernatorDecoder<T> {
     /// 解码器自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
@@ -228,22 +244,26 @@ pub trait TrHibernatorDecoder<T> {
     /// 并丢弃，然后只输出接下来的 `count` 个元素。`count == 0` 时实现应当只跳过
     /// `skip` 个元素（或立即成功）。
     ///
-    /// 取消由 future drop 传播。默认内存 codec 天然可取消。
-    async fn decode<'a, R, W, E>(
+    /// 返回的 future 实现 [`TrMayCancel`]：直接 `.await` 表示不附加取消令牌，
+    /// `.may_cancel_with(token).await` 表示选择取消路径。实现内部应把令牌继续
+    /// 传给异步设备操作。
+    fn decode<'a, R, W, E>(
         &'a mut self,
         reader: &'a mut R,
         skip: usize,
         count: usize,
         writer: &'a mut W,
-    ) -> Result<(), E>
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         R: TrBuffRead<u8> + 'a,
         W: TrBuffWrite<T> + 'a,
         E: From<Self::Error>
             + From<<R as TrBuffTryRead<u8>>::Err>
             + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
             + From<<W as TrBuffTryWrite<T>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>
+            + 'a,
         T: 'a;
 }
 
@@ -333,54 +353,51 @@ where
     /// hibernator 写端自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
-    /// 写入一页的 future。
-    type WritePageAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
-    where
-        Self: 'f,
-        T: 'f;
-
     /// 写入一个完整的上游 PEBB 页。
     ///
     /// `data` 的长度是 PEBB 单页的元素容量（由 [`PageLayout`] 与 `T` 的大小推得），
-    /// 页号按上游 PEBB 页号传入。
+    /// 页号按上游 PEBB 页号传入。返回的 future 实现 [`TrMayCancel`]：直接
+    /// `.await` 表示不附加取消令牌，`.may_cancel_with(token).await` 表示选择
+    /// 取消路径。
     ///
     /// 取消安全契约：future 在就绪前被丢弃时，不得向读者暴露半页数据；调用方
     /// 会用同一页号重试整页写入。
-    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [T]) -> Self::WritePageAsync<'f>
+    fn write_page_async<'f>(
+        &'f mut self,
+        page: PageNo,
+        data: &'f [T],
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
+        Self::Error: 'f,
         T: 'f;
 
     /// 同步刷新写端。
     fn try_flush(&mut self) -> Result<(), Self::Error>;
 
-    /// 刷新写端的 future。
-    type FlushAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
-    where
-        Self: 'f,
-        T: 'f;
-
     /// 刷新写端（跨进程实现可能失败）。
-    fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
+    ///
+    /// 返回的 future 实现 [`TrMayCancel`]；取消令牌是可选的。
+    fn flush_async<'f>(
+        &'f mut self,
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f,
+        Self::Error: 'f,
         T: 'f;
 
     /// 同步关闭写端。
     fn close(&mut self) -> Result<(), Self::Error>;
 
-    /// 关闭写端的 future。
-    type CloseAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
-    where
-        Self: 'f,
-        T: 'f;
-
     /// 关闭写端（封生产端）。
-    fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
+    ///
+    /// 返回的 future 实现 [`TrMayCancel`]；取消令牌是可选的。
+    fn close_async<'f>(
+        &'f mut self,
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f,
+        Self::Error: 'f,
         T: 'f;
 }
 
@@ -436,32 +453,30 @@ where
     /// 读取时返回的页数据；以元素切片暴露。
     type Page: AsRef<[T]>;
 
-    /// 从冷存储读取一页的 future。
-    type ReadPageAsync<'f>: TrMayCancel<'f, MayCancelOutput = SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
-    where
-        Self: 'f,
-        T: 'f;
-
     /// 请求 `page` 页从元素偏移 `offset` 开始的连续数据。
     ///
     /// `demand` 的上下界同样以**元素**为单位。返回 `SomeOf::Left(page)` 时，
     /// `page` 应从元素 `offset` 起提供连续元素（实现可以多返回，PEBB 会按
     /// 元素容量与 demand 截断）。返回页中的每个元素都必须是已经由 decoder
     /// 成功构造的合法 `T`。
+    ///
+    /// 返回的 future 实现 [`TrMayCancel`]：直接 `.await` 表示不附加取消令牌，
+    /// `.may_cancel_with(token).await` 表示选择取消路径。
     fn read_page_async<'f>(
         &'f self,
         page: PageNo,
         offset: usize,
         demand: &'f Demand<usize>,
-    ) -> Self::ReadPageAsync<'f>
+    ) -> impl TrMayCancel<'f, MayCancelOutput = SomeOf<Self::Page, PebbConsumerError<Self::Error>>> + 'f
     where
         Self: 'f,
-        T: 'f,
+        Self::Error: 'f,
+        Self::Page: 'f,
         T: 'f;
 
     /// 告知 hibernator：页号 `< floor` 的页不再被任何上层 reader 需要。
     ///
-    /// 这是提示而不是强制回收命令；实现可以据此释放内存，也可以忽略。
+    /// 这是提示而不是强制回收命令。实现可以据此释放内存，也可以忽略。
     fn set_retain_floor(&self, floor: PageNo);
 }
 
@@ -544,6 +559,34 @@ impl<T> Default for MemoryDecoder<T> {
     }
 }
 
+/// `MemoryEncoder` 的异步编码步骤；生成可取消 future 类型。
+#[gen_may_cancel_future(MemoryEncode, pub(crate), new(pub(crate)))]
+async fn memory_encode_impl_<'a, T, W, E, K>(
+    _encoder: &'a mut MemoryEncoder<T>,
+    data: &'a [T],
+    writer: &'a mut W,
+    cancel: K,
+) -> Result<(), E>
+where
+    T: PebbItem + 'a,
+    W: TrBuffWrite<u8> + 'a,
+    E: From<Infallible>
+        + From<<W as TrBuffTryWrite<u8>>::Err>
+        + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+        + 'a,
+    K: TrCancellationToken,
+{
+    let byte_len = core::mem::size_of::<T>().saturating_mul(data.len());
+    // SAFETY: `T: PebbItem` 保证 `T` 无 padding、按位可存储且没有指针/Drop；
+    // 切片起点按 `T` 对齐，长度由元素数与 `size_of::<T>()` 精确计算。
+    let bytes = unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) };
+    let _ = writer
+        .write_all_async(bytes)
+        .may_cancel_with(cancel.child_token())
+        .await?;
+    Result::Ok(())
+}
+
 impl<T> TrHibernatorEncoder<T> for MemoryEncoder<T>
 where
     T: PebbItem,
@@ -554,21 +597,91 @@ where
         Option::Some(core::mem::size_of::<T>())
     }
 
-    async fn encode<'a, W, E>(&'a mut self, data: &'a [T], writer: &'a mut W) -> Result<(), E>
+    fn encode<'a, W, E>(
+        &'a mut self,
+        data: &'a [T],
+        writer: &'a mut W,
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         W: TrBuffWrite<u8> + 'a,
         E: From<Self::Error>
             + From<<W as TrBuffTryWrite<u8>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+            + 'a,
         T: 'a,
     {
-        let byte_len = core::mem::size_of::<T>().saturating_mul(data.len());
-        // SAFETY: `T: PebbItem` 保证 `T` 无 padding、按位可存储且没有指针/Drop；
-        // 切片起点按 `T` 对齐，长度由元素数与 `size_of::<T>()` 精确计算。
-        let bytes = unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), byte_len) };
-        let _ = writer.write_all_async(bytes).await?;
-        Result::Ok(())
+        MemoryEncodeAsync::<'a, 'a, T, W, E>::new(self, data, writer)
     }
+}
+
+/// `MemoryDecoder` 的异步解码步骤；生成可取消 future 类型。
+#[gen_may_cancel_future(MemoryDecode, pub(crate), new(pub(crate)))]
+async fn memory_decode_impl_<'a, T, R, W, E, K>(
+    _decoder: &'a mut MemoryDecoder<T>,
+    reader: &'a mut R,
+    skip: usize,
+    count: usize,
+    writer: &'a mut W,
+    cancel: K,
+) -> Result<(), E>
+where
+    T: PebbItem + 'a,
+    R: TrBuffRead<u8> + 'a,
+    W: TrBuffWrite<T> + 'a,
+    E: From<Infallible>
+        + From<<R as TrBuffTryRead<u8>>::Err>
+        + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
+        + From<<W as TrBuffTryWrite<T>>::Err>
+        + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>
+        + 'a,
+    K: TrCancellationToken,
+{
+    let size = core::mem::size_of::<T>();
+    if size == 0 {
+        // `T: PebbItem` 且为零大小类型时没有需要读取的字节；按零大小类型的
+        // 唯一值构造并写入，跳过阶段也不需要消费输入。
+        for _ in 0..count {
+            // SAFETY: 零大小类型没有未初始化的位；`PebbItem` 允许任意位模式。
+            let value = unsafe { MaybeUninit::<T>::zeroed().assume_init() };
+            let _ = writer
+                .write_all_async(core::slice::from_ref(&value))
+                .may_cancel_with(cancel.child_token())
+                .await?;
+        }
+        return Result::Ok(());
+    }
+    for _ in 0..skip {
+        let mut slot = MaybeUninit::<T>::uninit();
+        // SAFETY: `slot` 独占地借用为 `size` 个未初始化字节；读取只会写入这些
+        // 字节，且不会同时存在别的别名。
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
+        };
+        let _ = reader
+            .read_all_async(buf)
+            .may_cancel_with(cancel.child_token())
+            .await?;
+    }
+    for _ in 0..count {
+        let mut slot = MaybeUninit::<T>::uninit();
+        // SAFETY: 同跳过阶段；读完 `size` 个字节后，`PebbItem` 保证该位模式
+        // 是合法的 `T`。
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
+        };
+        let _ = reader
+            .read_all_async(buf)
+            .may_cancel_with(cancel.child_token())
+            .await?;
+        // SAFETY: 上一行已读满 `size_of::<T>()` 个字节，且 `T: PebbItem`。
+        let value = unsafe { slot.assume_init() };
+        let _ = writer
+            .write_all_async(core::slice::from_ref(&value))
+            .may_cancel_with(cancel.child_token())
+            .await?;
+    }
+    Result::Ok(())
 }
 
 impl<T> TrHibernatorDecoder<T> for MemoryDecoder<T>
@@ -577,60 +690,26 @@ where
 {
     type Error = Infallible;
 
-    async fn decode<'a, R, W, E>(
+    fn decode<'a, R, W, E>(
         &'a mut self,
         reader: &'a mut R,
         skip: usize,
         count: usize,
         writer: &'a mut W,
-    ) -> Result<(), E>
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         R: TrBuffRead<u8> + 'a,
         W: TrBuffWrite<T> + 'a,
         E: From<Self::Error>
             + From<<R as TrBuffTryRead<u8>>::Err>
             + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
             + From<<W as TrBuffTryWrite<T>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>
+            + 'a,
         T: 'a,
     {
-        let size = core::mem::size_of::<T>();
-        if size == 0 {
-            // `T: PebbItem` 且为零大小类型时没有需要读取的字节；按零大小类型的
-            // 唯一值构造并写入，跳过阶段也不需要消费输入。
-            for _ in 0..count {
-                // SAFETY: 零大小类型没有未初始化的位；`PebbItem` 允许任意位模式。
-                let value = unsafe { MaybeUninit::<T>::zeroed().assume_init() };
-                let _ = writer
-                    .write_all_async(core::slice::from_ref(&value))
-                    .await?;
-            }
-            return Result::Ok(());
-        }
-        for _ in 0..skip {
-            let mut slot = MaybeUninit::<T>::uninit();
-            // SAFETY: `slot` 独占地借用为 `size` 个未初始化字节；读取只会写入这些
-            // 字节，且不会同时存在别的别名。
-            let buf = unsafe {
-                core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
-            };
-            let _ = reader.read_all_async(buf).await?;
-        }
-        for _ in 0..count {
-            let mut slot = MaybeUninit::<T>::uninit();
-            // SAFETY: 同跳过阶段；读完 `size` 个字节后，`PebbItem` 保证该位模式
-            // 是合法的 `T`。
-            let buf = unsafe {
-                core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<MaybeUninit<u8>>(), size)
-            };
-            let _ = reader.read_all_async(buf).await?;
-            // SAFETY: 上一行已读满 `size_of::<T>()` 个字节，且 `T: PebbItem`。
-            let value = unsafe { slot.assume_init() };
-            let _ = writer
-                .write_all_async(core::slice::from_ref(&value))
-                .await?;
-        }
-        Result::Ok(())
+        MemoryDecodeAsync::<'a, 'a, T, R, W, E>::new(self, reader, skip, count, writer)
     }
 }
 
@@ -708,54 +787,61 @@ impl<T: Clone> TrHibernator<T> for Blackhole {
 impl<T> TrHibernatorEncoder<T> for Blackhole {
     type Error = Infallible;
 
-    async fn encode<'a, W, E>(&'a mut self, _data: &'a [T], _writer: &'a mut W) -> Result<(), E>
+    fn encode<'a, W, E>(
+        &'a mut self,
+        _data: &'a [T],
+        _writer: &'a mut W,
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         W: TrBuffWrite<u8> + 'a,
         E: From<Self::Error>
             + From<<W as TrBuffTryWrite<u8>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+            + 'a,
         T: 'a,
     {
-        Result::Ok(())
+        future::ready(Result::Ok(()))
     }
 }
 
 impl<T> TrHibernatorDecoder<T> for Blackhole {
     type Error = Infallible;
 
-    async fn decode<'a, R, W, E>(
+    fn decode<'a, R, W, E>(
         &'a mut self,
         _reader: &'a mut R,
         _skip: usize,
         _count: usize,
         _writer: &'a mut W,
-    ) -> Result<(), E>
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         R: TrBuffRead<u8> + 'a,
         W: TrBuffWrite<T> + 'a,
         E: From<Self::Error>
             + From<<R as TrBuffTryRead<u8>>::Err>
             + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
             + From<<W as TrBuffTryWrite<T>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<T>>::Err>>
+            + 'a,
         T: 'a,
     {
-        Result::Ok(())
+        future::ready(Result::Ok(()))
     }
 }
 
 impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
     type Error = Infallible;
 
-    type WritePageAsync<'f>
-        = future::Ready<Result<(), Self::Error>>
+    fn write_page_async<'f>(
+        &'f mut self,
+        page: PageNo,
+        _data: &'f [T],
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f;
-
-    fn write_page_async<'f>(&'f mut self, page: PageNo, _data: &'f [T]) -> Self::WritePageAsync<'f>
-    where
-        Self: 'f,
+        Self::Error: 'f,
         T: 'f,
     {
         self.state_
@@ -768,15 +854,12 @@ impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
         Result::Ok(())
     }
 
-    type FlushAsync<'f>
-        = future::Ready<Result<(), Self::Error>>
+    fn flush_async<'f>(
+        &'f mut self,
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f;
-
-    fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
-    where
-        Self: 'f,
+        Self::Error: 'f,
         T: 'f,
     {
         future::ready(Result::Ok(()))
@@ -787,15 +870,12 @@ impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
         Result::Ok(())
     }
 
-    type CloseAsync<'f>
-        = future::Ready<Result<(), Self::Error>>
+    fn close_async<'f>(
+        &'f mut self,
+    ) -> impl TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>> + 'f
     where
         Self: 'f,
-        T: 'f;
-
-    fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
-    where
-        Self: 'f,
+        Self::Error: 'f,
         T: 'f,
     {
         self.state_.closed_.store(true, Ordering::Release);
@@ -807,20 +887,16 @@ impl<T: Clone> TrHibernatorRead<T> for Blackhole {
     type Error = Infallible;
     type Page = [T; 0];
 
-    type ReadPageAsync<'f>
-        = future::Ready<SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
-    where
-        Self: 'f,
-        T: 'f;
-
     fn read_page_async<'f>(
         &'f self,
         page: PageNo,
         _offset: usize,
         _demand: &'f Demand<usize>,
-    ) -> Self::ReadPageAsync<'f>
+    ) -> impl TrMayCancel<'f, MayCancelOutput = SomeOf<Self::Page, PebbConsumerError<Self::Error>>> + 'f
     where
         Self: 'f,
+        Self::Error: 'f,
+        Self::Page: 'f,
         T: 'f,
     {
         let end = self.state_.end_.load(Ordering::Acquire);

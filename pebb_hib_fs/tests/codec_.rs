@@ -1,5 +1,8 @@
 //! 自定义 encoder/decoder 与等长/变长文件格式的端到端测试。
 
+#![feature(impl_trait_in_assoc_type)]
+#![feature(unboxed_closures)]
+
 use std::{
     alloc::Global,
     convert::Infallible,
@@ -8,9 +11,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use buffex::x_deps::abs_buff::{
-    Demand, IncompleteError, TrBuffFlush, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+use buffex::x_deps::{
+    abs_buff::{
+        Demand, IncompleteError, TrBuffFlush, TrBuffRead, TrBuffTryRead, TrBuffTryWrite,
+        TrBuffWrite,
+        buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+    },
+    abs_cancel,
+    abs_cancel::{TrCancellationToken, TrMayCancel},
+    gen_mcf2::gen_may_cancel_future,
 };
 use pebb_hib_fs::{Hibernator, HibernatorConfig};
 use pebb_mq::{
@@ -61,76 +70,170 @@ struct WordDecoder;
 struct PairEncoder;
 struct PairDecoder;
 
+/// `WordEncoder` 的异步编码步骤；生成可取消 future 类型。
+#[gen_may_cancel_future(WordEncode, pub)]
+async fn word_encode_impl_<'a, W, E, K>(
+    _encoder: &'a mut WordEncoder,
+    data: &'a [Word],
+    writer: &'a mut W,
+    cancel: K,
+) -> Result<(), E>
+where
+    W: TrBuffWrite<u8> + 'a,
+    E: From<Infallible>
+        + From<<W as TrBuffTryWrite<u8>>::Err>
+        + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+        + 'a,
+    K: TrCancellationToken,
+{
+    for word in data {
+        let bytes = word.0.as_bytes();
+        let len = (bytes.len() as u32).to_le_bytes();
+        writer
+            .write_all_async(&len[..])
+            .may_cancel_with(cancel.child_token())
+            .await?;
+        writer
+            .write_all_async(bytes)
+            .may_cancel_with(cancel.child_token())
+            .await?;
+    }
+    Result::Ok(())
+}
+
 impl TrHibernatorEncoder<Word> for WordEncoder {
     type Error = Infallible;
 
-    async fn encode<'a, W, E>(&'a mut self, data: &'a [Word], writer: &'a mut W) -> Result<(), E>
+    fn encode<'a, W, E>(
+        &'a mut self,
+        data: &'a [Word],
+        writer: &'a mut W,
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         W: TrBuffWrite<u8> + 'a,
         E: From<Self::Error>
             + From<<W as TrBuffTryWrite<u8>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+            + 'a,
         Word: 'a,
     {
-        for word in data {
-            let bytes = word.0.as_bytes();
-            let len = (bytes.len() as u32).to_le_bytes();
-            writer.write_all_async(&len[..]).await?;
-            writer.write_all_async(bytes).await?;
-        }
-        Result::Ok(())
+        WordEncodeAsync::<'a, 'a, W, E>::new(self, data, writer)
     }
+}
+
+/// `WordDecoder` 的异步解码步骤；生成可取消 future 类型。
+#[gen_may_cancel_future(WordDecode, pub)]
+async fn word_decode_impl_<'a, R, W, E, K>(
+    _decoder: &'a mut WordDecoder,
+    reader: &'a mut R,
+    skip: usize,
+    count: usize,
+    writer: &'a mut W,
+    cancel: K,
+) -> Result<(), E>
+where
+    R: TrBuffRead<u8> + 'a,
+    W: TrBuffWrite<Word> + 'a,
+    E: From<Infallible>
+        + From<<R as TrBuffTryRead<u8>>::Err>
+        + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
+        + From<<W as TrBuffTryWrite<Word>>::Err>
+        + From<IncompleteError<<W as TrBuffTryWrite<Word>>::Err>>
+        + 'a,
+    K: TrCancellationToken,
+{
+    let total = skip.saturating_add(count);
+    for index in 0..total {
+        let mut len_bytes = [MaybeUninit::<u8>::uninit(); 4];
+        reader
+            .read_all_async(&mut len_bytes[..])
+            .may_cancel_with(cancel.child_token())
+            .await?;
+        let mut len = [0u8; 4];
+        for (dst, src) in len.iter_mut().zip(len_bytes.iter()) {
+            // SAFETY: `read_all_async` 已把四个字节全部初始化。
+            *dst = unsafe { src.assume_init() };
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        let mut raw = Vec::<MaybeUninit<u8>>::with_capacity(len);
+        raw.resize_with(len, MaybeUninit::uninit);
+        reader
+            .read_all_async(&mut raw[..])
+            .may_cancel_with(cancel.child_token())
+            .await?;
+        if index < skip {
+            continue;
+        }
+        let bytes: Vec<u8> = raw
+            .into_iter()
+            .map(|byte| {
+                // SAFETY: `read_all_async` 已把全部载荷字节初始化。
+                unsafe { byte.assume_init() }
+            })
+            .collect();
+        let word = Word(String::from_utf8(bytes).expect("测试 codec 只处理合法 UTF-8"));
+        let slot = [MaybeUninit::new(word)];
+        writer
+            .write_all_async(&slot[..])
+            .may_cancel_with(cancel.child_token())
+            .await?;
+    }
+    Result::Ok(())
 }
 
 impl TrHibernatorDecoder<Word> for WordDecoder {
     type Error = Infallible;
 
-    async fn decode<'a, R, W, E>(
+    fn decode<'a, R, W, E>(
         &'a mut self,
         reader: &'a mut R,
         skip: usize,
         count: usize,
         writer: &'a mut W,
-    ) -> Result<(), E>
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         R: TrBuffRead<u8> + 'a,
         W: TrBuffWrite<Word> + 'a,
         E: From<Self::Error>
             + From<<R as TrBuffTryRead<u8>>::Err>
             + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
             + From<<W as TrBuffTryWrite<Word>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<Word>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<Word>>::Err>>
+            + 'a,
         Word: 'a,
     {
-        let total = skip.saturating_add(count);
-        for index in 0..total {
-            let mut len_bytes = [MaybeUninit::<u8>::uninit(); 4];
-            reader.read_all_async(&mut len_bytes[..]).await?;
-            let mut len = [0u8; 4];
-            for (dst, src) in len.iter_mut().zip(len_bytes.iter()) {
-                // SAFETY: `read_all_async` 已把四个字节全部初始化。
-                *dst = unsafe { src.assume_init() };
-            }
-            let len = u32::from_le_bytes(len) as usize;
-            let mut raw = Vec::<MaybeUninit<u8>>::with_capacity(len);
-            raw.resize_with(len, MaybeUninit::uninit);
-            reader.read_all_async(&mut raw[..]).await?;
-            if index < skip {
-                continue;
-            }
-            let bytes: Vec<u8> = raw
-                .into_iter()
-                .map(|byte| {
-                    // SAFETY: `read_all_async` 已把全部载荷字节初始化。
-                    unsafe { byte.assume_init() }
-                })
-                .collect();
-            let word = Word(String::from_utf8(bytes).expect("测试 codec 只处理合法 UTF-8"));
-            let slot = [MaybeUninit::new(word)];
-            writer.write_all_async(&slot[..]).await?;
-        }
-        Result::Ok(())
+        WordDecodeAsync::<'a, 'a, R, W, E>::new(self, reader, skip, count, writer)
     }
+}
+
+/// `PairEncoder` 的异步编码步骤；生成可取消 future 类型。
+#[gen_may_cancel_future(PairEncode, pub)]
+async fn pair_encode_impl_<'a, W, E, K>(
+    _encoder: &'a mut PairEncoder,
+    data: &'a [Pair],
+    writer: &'a mut W,
+    cancel: K,
+) -> Result<(), E>
+where
+    W: TrBuffWrite<u8> + 'a,
+    E: From<Infallible>
+        + From<<W as TrBuffTryWrite<u8>>::Err>
+        + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+        + 'a,
+    K: TrCancellationToken,
+{
+    for pair in data {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&pair.left_.to_be_bytes());
+        bytes[4..].copy_from_slice(&pair.right_.to_be_bytes());
+        writer
+            .write_all_async(&bytes[..])
+            .may_cancel_with(cancel.child_token())
+            .await?;
+    }
+    Result::Ok(())
 }
 
 impl TrHibernatorEncoder<Pair> for PairEncoder {
@@ -140,62 +243,94 @@ impl TrHibernatorEncoder<Pair> for PairEncoder {
         Option::Some(8)
     }
 
-    async fn encode<'a, W, E>(&'a mut self, data: &'a [Pair], writer: &'a mut W) -> Result<(), E>
+    fn encode<'a, W, E>(
+        &'a mut self,
+        data: &'a [Pair],
+        writer: &'a mut W,
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         W: TrBuffWrite<u8> + 'a,
         E: From<Self::Error>
             + From<<W as TrBuffTryWrite<u8>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<u8>>::Err>>
+            + 'a,
         Pair: 'a,
     {
-        for pair in data {
-            let mut bytes = [0u8; 8];
-            bytes[..4].copy_from_slice(&pair.left_.to_be_bytes());
-            bytes[4..].copy_from_slice(&pair.right_.to_be_bytes());
-            writer.write_all_async(&bytes[..]).await?;
-        }
-        Result::Ok(())
+        PairEncodeAsync::<'a, 'a, W, E>::new(self, data, writer)
     }
+}
+
+/// `PairDecoder` 的异步解码步骤；生成可取消 future 类型。
+#[gen_may_cancel_future(PairDecode, pub)]
+async fn pair_decode_impl_<'a, R, W, E, K>(
+    _decoder: &'a mut PairDecoder,
+    reader: &'a mut R,
+    skip: usize,
+    count: usize,
+    writer: &'a mut W,
+    cancel: K,
+) -> Result<(), E>
+where
+    R: TrBuffRead<u8> + 'a,
+    W: TrBuffWrite<Pair> + 'a,
+    E: From<Infallible>
+        + From<<R as TrBuffTryRead<u8>>::Err>
+        + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
+        + From<<W as TrBuffTryWrite<Pair>>::Err>
+        + From<IncompleteError<<W as TrBuffTryWrite<Pair>>::Err>>
+        + 'a,
+    K: TrCancellationToken,
+{
+    for index in 0..skip.saturating_add(count) {
+        let mut raw = [MaybeUninit::<u8>::uninit(); 8];
+        reader
+            .read_all_async(&mut raw[..])
+            .may_cancel_with(cancel.child_token())
+            .await?;
+        let mut bytes = [0u8; 8];
+        for (dst, src) in bytes.iter_mut().zip(raw.iter()) {
+            // SAFETY: `read_all_async` 已把八个字节全部初始化。
+            *dst = unsafe { src.assume_init() };
+        }
+        if index < skip {
+            continue;
+        }
+        let pair = Pair {
+            left_: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            right_: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        };
+        writer
+            .write_all_async(core::slice::from_ref(&pair))
+            .may_cancel_with(cancel.child_token())
+            .await?;
+    }
+    Result::Ok(())
 }
 
 impl TrHibernatorDecoder<Pair> for PairDecoder {
     type Error = Infallible;
 
-    async fn decode<'a, R, W, E>(
+    fn decode<'a, R, W, E>(
         &'a mut self,
         reader: &'a mut R,
         skip: usize,
         count: usize,
         writer: &'a mut W,
-    ) -> Result<(), E>
+    ) -> impl TrMayCancel<'a, MayCancelOutput = Result<(), E>> + 'a
     where
+        Self: 'a,
         R: TrBuffRead<u8> + 'a,
         W: TrBuffWrite<Pair> + 'a,
         E: From<Self::Error>
             + From<<R as TrBuffTryRead<u8>>::Err>
             + From<IncompleteError<<R as TrBuffTryRead<u8>>::Err>>
             + From<<W as TrBuffTryWrite<Pair>>::Err>
-            + From<IncompleteError<<W as TrBuffTryWrite<Pair>>::Err>>,
+            + From<IncompleteError<<W as TrBuffTryWrite<Pair>>::Err>>
+            + 'a,
         Pair: 'a,
     {
-        for index in 0..skip.saturating_add(count) {
-            let mut raw = [MaybeUninit::<u8>::uninit(); 8];
-            reader.read_all_async(&mut raw[..]).await?;
-            let mut bytes = [0u8; 8];
-            for (dst, src) in bytes.iter_mut().zip(raw.iter()) {
-                // SAFETY: `read_all_async` 已把八个字节全部初始化。
-                *dst = unsafe { src.assume_init() };
-            }
-            if index < skip {
-                continue;
-            }
-            let pair = Pair {
-                left_: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-                right_: u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            };
-            writer.write_all_async(core::slice::from_ref(&pair)).await?;
-        }
-        Result::Ok(())
+        PairDecodeAsync::<'a, 'a, R, W, E>::new(self, reader, skip, count, writer)
     }
 }
 

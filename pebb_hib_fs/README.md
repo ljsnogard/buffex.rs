@@ -11,6 +11,8 @@
   `buffex_compio_adapt` 的设备级适配器，适配层的中转缓冲属于运行期开销。
 - `T` 只需 `Clone + Sync`；默认的内存 codec 要求 `T: PebbItem`。自定义 encoder/decoder
   可以支持变长编码和非 POD 类型。
+- 读写 trait 与自定义 codec 的异步方法都返回 RPITIT 的 `impl TrMayCancel`，调用方
+  可以直接 `.await`，也可以选择 `.may_cancel_with(token).await`。
 
 ## 用法
 

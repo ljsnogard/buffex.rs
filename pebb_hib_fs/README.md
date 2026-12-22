@@ -1,6 +1,6 @@
-# pebb_hib
+# pebb_hib_fs
 
-`pebb_hib` 是基于 compio 异步文件 API 的 `pebb_mq::TrHibernator` 实现。
+`pebb_hib_fs` 是基于 compio 异步文件 API 的 `pebb_mq::TrHibernator` 实现。
 它把 PEBB 淘汰或绕过写穿的整页数据写入文件，并在 reader 访问冷页时按页号和字节偏移返回数据。
 
 - 一个 `Hibernator` 服务一个 PEBB。
@@ -11,7 +11,7 @@
 ## 用法
 
 ```rust
-use pebb_hib::{Hibernator, HibernatorConfig};
+use pebb_hib_fs::{Hibernator, HibernatorConfig};
 use pebb_mq::{PageLayout, PageSize, Pebb, PebbConfig};
 
 let pebb_page_size = PageSize::Z1KB;
@@ -33,6 +33,8 @@ let (mut writer, mut reader) = pebb.split()?;
 - `HibernatorConfig::new(page_size, memory_pages)` 配置 hibernator 自有的页大小和页数。
   `memory_pages` 至少为 3：1 页控制页、1 页写端暂存页，其余为读端缓存页。
   hibernator 自有页大小可以和上游 PEBB 页大小不同。
+- `HibernatorConfig::new` 默认 `retain_file = false`，退出时删除数据文件。
+  使用 `.with_retain_file(true)` 保留文件。
 - `Hibernator::create` 使用全局分配器；需要自定义 `Allocator` 时使用
   `Hibernator::create_in(path, config, layout, alloc)`。
 - `PageLayout::for_pebb::<T>(pebb_page_size)` 必须与 `Pebb<T>` 实际使用的布局一致。
@@ -42,10 +44,11 @@ let (mut writer, mut reader) = pebb.split()?;
 
 - 文件和目录都由调用方选定：`Hibernator::create` / `create_in` 接收完整的文件路径，
   crate 不提供默认路径，也不创建目录。父目录不存在时，创建返回 I/O 错误。
-- `Hibernator` 不保存路径字段；路径只在创建时用于打开文件。路径由调用方管理。
+- 公开 hibernator 句柄不保存路径字段；路径由 I/O 线程在创建时保存，用于打开文件
+  以及退出时按选项删除文件。
 - 文件以读写模式打开，设置 `create(true)` 和 `truncate(true)`：
   文件不存在时创建，已存在时截断为 0。
-- 相对路径按创建阶段的进程当前工作目录解析。
+- 相对路径在创建时按进程当前工作目录转换为绝对路径；之后工作目录变化不影响退出时删除。
 - 同一路径不应被多个 `Hibernator` 同时打开；每个实例都会截断文件。
 - 文件内容按上游 PEBB 页号顺序写入，页数据位于文件偏移
   `page_no * PageLayout::bytes()`，没有额外文件头。hibernator 拒绝页号不连续的写入。
@@ -57,7 +60,11 @@ let (mut writer, mut reader) = pebb.split()?;
 - 控制页维护外部引用计数。最后一个 `Hibernator`/writer/reader 句柄以及所有由
   `read_page_async` 借出的 `HibernatorPage`（及其所属读段）都释放后，I/O 线程退出，
   释放控制页和 hibernator 内存页，并关闭文件。
-- **析构不会删除或截断文件。** 文件路径和文件本身仍保留在磁盘上，由调用方清理。
+- 默认 `retain_file = false`：文件关闭后，I/O 线程尝试删除创建时指定的文件。
+  删除失败不会阻止线程退出，文件可能残留。
+- `with_retain_file(true)`：文件保留在磁盘上，由调用方清理。
+- 删除发生在 I/O 线程退出阶段，是异步的。句柄全部释放后，如果立即用同一路径新建
+  hibernator，应先确认旧文件已删除，或使用保留选项自行管理。
 - 再次用相同路径调用 `Hibernator::create` 会截断现有文件，之前的内容丢失。
 - `set_retain_floor` 只记录提示，不删除文件中的数据；`close` 只关闭写端，不删除文件；
   `flush` 不提供 `fsync` 语义。
@@ -72,4 +79,5 @@ let (mut writer, mut reader) = pebb.split()?;
   直到 Drop 才归还。多个等待者共享同一缓存窗口。
 - 内存页数量固定；读缓存页不足时新的读请求等待旧 `HibernatorPage` 释放。
 - `TrHibernatorRead` 的安全契约要求返回页满足对齐与长度；错误或取消路径不会交付未提交页。
-- 当前实现不回收已写入的外存数据，文件会随上游页号增长；崩溃一致性/掉电语义不在提供范围内。
+- 运行期间不回收已写入的外存数据，文件会随上游页号增长；退出时按 `retain_file`
+  选项保留或删除。崩溃一致性/掉电语义不在提供范围内。

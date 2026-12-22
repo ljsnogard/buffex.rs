@@ -5,6 +5,7 @@ use std::{
     mem::MaybeUninit,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
 };
 
 use pebb_mq::{PageLayout, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbReader, PebbWriter};
@@ -14,7 +15,7 @@ use buffex::x_deps::abs_buff::{
     buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
 use futures_executor::block_on;
-use pebb_hib::{Hibernator, HibernatorConfig};
+use pebb_hib_fs::{Hibernator, HibernatorConfig};
 
 type TestPebb_ = Pebb<u8, Hibernator, Global>;
 type TestWriter_<'a> = PebbWriter<&'a TestPebb_, u8, Hibernator, Global>;
@@ -33,7 +34,7 @@ impl TempFile_ {
     fn new_(tag: &str) -> Self {
         let id = NEXT_ID_.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "buffex_pebb_hibernator_{tag}_{}_{id}.bin",
+            "buffex_pebb_hib_fs_{tag}_{}_{id}.bin",
             std::process::id()
         ));
         TempFile_ { path_: path }
@@ -132,6 +133,49 @@ async fn read_exact_u32_(reader: &mut TestReaderU32_<'_>, len: usize) -> Vec<u32
         out.extend_from_slice(&part);
     }
     out
+}
+
+/// 测试目标：验证 `Pebb` 析构释放 hibernator 句柄后，默认配置删除数据文件。
+/// - 手段：创建 hibernator 与 `Pebb`，写入少量数据并关闭写端，drop writer、
+///   reader 与 `Pebb` 后轮询文件路径。
+/// - 判断：文件在超时前被删除。
+///
+/// Validate that dropping a Pebb releases its hibernator handles and the
+/// default configuration removes the data file.
+/// - Means: create a hibernator and a Pebb, write a small payload, close the
+///   writer, drop the writer, reader, and Pebb, then poll the file path.
+/// - Criteria: the file is removed before the timeout.
+#[test]
+fn pebb_drop_removes_default_data_file_() {
+    let temp = TempFile_::new_("pebb-remove");
+    let path = temp.path_().to_path_buf();
+    {
+        let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).expect("valid PEBB layout");
+        let hib = Hibernator::create(
+            path.clone(),
+            HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+            layout,
+        )
+        .expect("hibernator creation");
+        let config = PebbConfig::new(PageSize::Z1KB, 3)
+            .expect("valid page count")
+            .with_high_water(1)
+            .expect("valid high water mark");
+        let mut pebb = Pebb::<u8, Hibernator>::new(config, hib).expect("PEBB creation");
+        let (mut writer, reader) = pebb.split().expect("PEBB split");
+        let data: Vec<u8> = (0..1500u32).map(|value| (value % 251) as u8).collect();
+        block_on(async {
+            write_all_(&mut writer, &data).await;
+            writer.close_async().await.expect("PEBB close");
+        });
+        drop(writer);
+        drop(reader);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!path.exists(), "Pebb drop should remove the data file");
 }
 
 /// 测试目标：验证 PEBB 淘汰出的冷页确实经 hibernator 文件往返，并保持数据一致。
@@ -243,7 +287,7 @@ async fn pebb_registered_reader_finishes_evicted_page_() {
     ));
 }
 
-/// 测试目标：验证 reader 落后/暂停时大量新页经绕过路径写入 `pebb_hib`，恢复后
+/// 测试目标：验证 reader 落后/暂停时大量新页经绕过路径写入 `pebb_hib_fs`，恢复后
 /// 仍能完整重放流数据。
 /// - 手段：PEBB 6 页上限、水位 2；split 后克隆快读者；先写 3000 字节，让快读者
 ///   读 1000 字节而慢读者保持不动；继续写到 20000 字节并关闭写端，再分别读完
@@ -251,7 +295,7 @@ async fn pebb_registered_reader_finishes_evicted_page_() {
 /// - 判断：两个 reader 读到的字节序列都与源数据逐字节一致；最终都能观察到
 ///   `Closing`。
 ///
-/// Validate that bypassed pages are written through to `pebb_hib` and can be
+/// Validate that bypassed pages are written through to `pebb_hib_fs` and can be
 /// replayed in full after readers that fell behind resume.
 /// - Means: use a 6-page PEBB with high water 2; split a writer and clone a
 ///   fast reader; write 3000 bytes, let only the fast reader consume 1000
@@ -260,7 +304,7 @@ async fn pebb_registered_reader_finishes_evicted_page_() {
 /// - Criteria: both readers observe the exact source byte stream and then
 ///   `Closing`.
 #[compio::test]
-async fn bypassed_stream_roundtrips_through_pebb_hib_() {
+async fn bypassed_stream_roundtrips_through_pebb_hib_fs_() {
     let temp = TempFile_::new_("bypass");
     let hib = Hibernator::create(
         temp.path_(),

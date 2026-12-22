@@ -11,7 +11,7 @@ use crate::state_::PageView_;
 /// # Examples
 ///
 /// ```
-/// use pebb_hib::HibernatorPage;
+/// use pebb_hib_fs::HibernatorPage;
 ///
 /// fn accepts_page(page: HibernatorPage) -> HibernatorPage {
 ///     page

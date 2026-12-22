@@ -59,14 +59,15 @@ use crate::{
 /// * 文件按上游 PEBB 页号顺序追加，已提交页在 hibernator 存续期间保留；
 ///   `set_retain_floor` 目前只记录提示，不用于删除外存数据；
 /// * 文件路径由调用方指定，父目录必须已存在；文件以读写、创建、截断模式打开。
-///   `Pebb`/`Hibernator` 析构不会删除文件，调用方负责清理；
+///   默认在最后一个句柄释放、I/O 线程退出时删除该文件；通过
+///   [`HibernatorConfig::with_retain_file`] 设为保留时由调用方清理；
 /// * 线程/compio runtime 与分配器等 OS 资源的内部开销不在页分配纪律之内。
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use pebb_mq::{PageLayout, PageSize, TrHibernator};
-/// use pebb_hib::{Hibernator, HibernatorConfig};
+/// use pebb_hib_fs::{Hibernator, HibernatorConfig};
 ///
 /// let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).unwrap();
 /// let hib = Hibernator::create(
@@ -92,13 +93,15 @@ impl Hibernator<Global> {
     /// 文件打开成功或失败为止，因此不要求调用线程处于 compio runtime 内。
     ///
     /// `path` 是调用方选定的完整文件路径：父目录必须已存在；文件不存在时创建，
-    /// 已存在时截断。相对路径按进程当前工作目录解析。析构不会删除该文件。
+    /// 已存在时截断。相对路径在创建时按进程当前工作目录转换为绝对路径。默认在
+    /// 最后一个 hibernator 句柄及所有借出页释放、I/O 线程退出后删除该文件；使用
+    /// [`HibernatorConfig::with_retain_file`] 设为 `true` 可保留文件。
     ///
     /// # Examples
     ///
     /// ```no_run
     /// use pebb_mq::{PageLayout, PageSize};
-    /// use pebb_hib::{Hibernator, HibernatorConfig};
+    /// use pebb_hib_fs::{Hibernator, HibernatorConfig};
     ///
     /// let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).unwrap();
     /// let _hib = Hibernator::create(
@@ -137,7 +140,7 @@ where
     /// ```no_run
     /// extern crate alloc;
     /// use pebb_mq::{PageLayout, PageSize};
-    /// use pebb_hib::{Hibernator, HibernatorConfig};
+    /// use pebb_hib_fs::{Hibernator, HibernatorConfig};
     ///
     /// let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).unwrap();
     /// let _hib = Hibernator::<std::alloc::Global>::create_in(
@@ -157,6 +160,16 @@ where
         if layout.bytes() == 0 || layout.align() == 0 || !layout.align().is_power_of_two() {
             return Result::Err(HibernatorError::InvalidLayout);
         }
+        let path = {
+            let path = path.as_ref();
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map_err(HibernatorError::from)?
+                    .join(path)
+            }
+        };
         let page_bytes = config.page_size().bytes();
         let needed =
             frame_data_offset_for_align_(frame_align_for_align_(layout.align())).saturating_add(1);
@@ -263,13 +276,12 @@ where
 
         let init = InitSignal_::new_();
         let init_ptr = NonNull::from(&init);
-        let path_ref = path.as_ref();
-        let path_ptr = SendPtr_::new_(path_ref as *const Path as *mut Path);
         let args = WorkerArgs_::<A> {
             control_: SendPtr_::new_(control_ptr.as_ptr()),
             alloc_: SendPtr_::new_(alloc_ptr.as_ptr()),
-            path_: path_ptr,
+            path_: path,
             init_: SendPtr_::new_(init_ptr.as_ptr()),
+            retain_file_: config.retain_file(),
         };
         let spawned = thread::Builder::new().spawn(move || worker_main_(args));
         match spawned {
@@ -351,7 +363,7 @@ where
 /// # Examples
 ///
 /// ```no_run
-/// use pebb_hib::HibernatorWriter;
+/// use pebb_hib_fs::HibernatorWriter;
 ///
 /// fn accepts_writer(_writer: HibernatorWriter) {}
 /// ```
@@ -368,7 +380,7 @@ pub struct HibernatorWriter {
 /// # Examples
 ///
 /// ```no_run
-/// use pebb_hib::HibernatorReader;
+/// use pebb_hib_fs::HibernatorReader;
 ///
 /// fn accepts_reader(_reader: HibernatorReader) {}
 /// ```

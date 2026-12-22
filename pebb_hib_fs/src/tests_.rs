@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use pebb_mq::{
@@ -35,7 +35,7 @@ impl TempFile_ {
     fn new_(tag: &str) -> Self {
         let id = NEXT_ID_.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("pebb_hib_{tag}_{}_{id}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("pebb_hib_fs_{tag}_{}_{id}.bin", std::process::id()));
         TempFile_ { path_: path }
     }
 
@@ -501,6 +501,71 @@ async fn mismatched_split_layout_reports_invalid_layout_() {
         err,
         PebbConsumerError::Hibernator(HibernatorError::InvalidLayout)
     );
+}
+
+fn wait_until_absent_(path: &Path) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    !path.exists()
+}
+
+/// 测试目标：验证默认配置在最后一个 hibernator 句柄释放后删除数据文件。
+/// - 手段：以默认配置创建 hibernator，确认文件已创建，drop 该句柄，等待 I/O
+///   线程退出并检查路径。
+/// - 判断：文件在超时前消失。
+///
+/// Validate that the default configuration removes the data file after the
+/// last hibernator handle is dropped.
+/// - Means: create a hibernator with the default configuration, verify the file
+///   exists, drop the handle, and poll the path while the I/O thread exits.
+/// - Criteria: the path disappears before the timeout.
+#[test]
+fn default_config_removes_file_on_exit_() {
+    let temp = TempFile_::new_("remove-default");
+    let path = temp.path_().to_path_buf();
+    let layout = PageLayout::new(2048, 1);
+    let hib = Hibernator::create(
+        path.clone(),
+        HibernatorConfig::new(PageSize::Z1KB, 3).expect("valid config"),
+        layout,
+    )
+    .expect("hibernator creation");
+    assert!(path.exists(), "file should be created by create");
+    drop(hib);
+    assert!(
+        wait_until_absent_(&path),
+        "default config must remove the data file on exit"
+    );
+}
+
+/// 测试目标：验证 `with_retain_file(true)` 会保留数据文件。
+/// - 手段：以保留选项创建 hibernator，drop 句柄后等待 I/O 线程退出窗口，再检查
+///   文件路径。
+/// - 判断：句柄释放后文件仍然存在。
+///
+/// Validate that with_retain_file(true) keeps the data file after exit.
+/// - Means: create a hibernator with the retain option, drop the handle, wait
+///   for the I/O thread exit window, and inspect the path.
+/// - Criteria: the file still exists after the handle is released.
+#[test]
+fn retained_config_keeps_file_on_exit_() {
+    let temp = TempFile_::new_("retain");
+    let path = temp.path_().to_path_buf();
+    let layout = PageLayout::new(2048, 1);
+    let hib = Hibernator::create(
+        path.clone(),
+        HibernatorConfig::new(PageSize::Z1KB, 3)
+            .expect("valid config")
+            .with_retain_file(true),
+        layout,
+    )
+    .expect("hibernator creation");
+    assert!(path.exists(), "file should be created by create");
+    drop(hib);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(path.exists(), "retained config must keep the data file");
 }
 
 static PROBE_ALLOCS_: AtomicUsize = AtomicUsize::new(0);

@@ -48,12 +48,18 @@
   `pebb_mq: 高水位时淘汰旧页还是绕过新页（缓存准入与多读者调度）`
   — **OPEN / 已实现，待评审**。`feat/pebb-mq-bypass` 分支实现基于 reader 游标
   next-use 的准入/绕过与 hibernator 顺序持久化；`buffex_hibernator` 同分支重命名为
-  `pebb_hib`。设计、测试与 synthetic 对比结果见 issue 评论。
+  `pebb_hib`（后见 #7 改名为 `pebb_hib_fs`）。设计、测试与 synthetic 对比结果见
+  issue 评论。
 - [#6](https://github.com/ljsnogard/buffex.rs/issues/6)
   `pebb_mq/pebb_hib: 让 TrHibernator 面向字节并显式表达页布局`
   — **OPEN / 已实现，待评审**。`refactor/pebb-hib-bytes` 移除 `TrHibernator` 的 `T`
   泛型，以 `PageLayout` + 字节 offset/`Demand` 表达上游页；`Pebb<T>` 统一处理
   元素与字节换算，并以 `PebbItem` 约束可存储元素类型。结果见 issue 评论。
+- [#7](https://github.com/ljsnogard/buffex.rs/issues/7)
+  `pebb_hib_fs: 重命名文件系统 hibernator 并增加退出保留文件选项`
+  — **OPEN / 已实现，待评审**。`feat/pebb-hib-fs` 将 `pebb_hib` 重命名为
+  `pebb_hib_fs`；`HibernatorConfig::with_retain_file(bool)` 控制退出时是否保留
+  数据文件，默认在最后一个句柄释放、I/O 线程退出后删除文件。
 
 
 ## 文件命名与写作约定

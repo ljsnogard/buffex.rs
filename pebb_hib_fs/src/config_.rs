@@ -19,20 +19,26 @@ use pebb_mq::PageSize;
 ///
 /// 因此至少需要 3 页。`page_size` 必须是 1KiB..=4GiB 之间且为 2 的幂。
 ///
+/// `retain_file` 控制最后一个 hibernator 句柄释放、I/O 线程退出后是否保留数据文件。
+/// 默认为 `false`：退出时删除创建时指定路径上的文件。通过
+/// [`with_retain_file`](Self::with_retain_file) 设为 `true` 可保留文件，由调用方管理。
+///
 /// # Examples
 ///
 /// ```
 /// use pebb_mq::PageSize;
-/// use pebb_hib::HibernatorConfig;
+/// use pebb_hib_fs::HibernatorConfig;
 ///
 /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 8).unwrap();
 /// assert_eq!(cfg.page_size(), PageSize::Z4KB);
 /// assert_eq!(cfg.memory_pages(), 8);
+/// assert!(!cfg.retain_file());
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HibernatorConfig {
     page_size_: PageSize,
     memory_pages_: usize,
+    retain_file_: bool,
 }
 
 impl HibernatorConfig {
@@ -42,7 +48,7 @@ impl HibernatorConfig {
     ///
     /// ```
     /// use pebb_mq::PageSize;
-    /// use pebb_hib::HibernatorConfig;
+    /// use pebb_hib_fs::HibernatorConfig;
     ///
     /// assert!(HibernatorConfig::new(PageSize::Z1KB, 2).is_err());
     /// assert!(HibernatorConfig::new(PageSize::new(1000), 4).is_err());
@@ -65,6 +71,7 @@ impl HibernatorConfig {
         Result::Ok(HibernatorConfig {
             page_size_: page_size,
             memory_pages_: memory_pages,
+            retain_file_: false,
         })
     }
 
@@ -74,7 +81,7 @@ impl HibernatorConfig {
     ///
     /// ```
     /// use pebb_mq::PageSize;
-    /// use pebb_hib::HibernatorConfig;
+    /// use pebb_hib_fs::HibernatorConfig;
     ///
     /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 4).unwrap();
     /// assert_eq!(cfg.page_size(), PageSize::Z4KB);
@@ -89,13 +96,46 @@ impl HibernatorConfig {
     ///
     /// ```
     /// use pebb_mq::PageSize;
-    /// use pebb_hib::HibernatorConfig;
+    /// use pebb_hib_fs::HibernatorConfig;
     ///
     /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 4).unwrap();
     /// assert_eq!(cfg.memory_pages(), 4);
     /// ```
     pub const fn memory_pages(self) -> usize {
         self.memory_pages_
+    }
+
+    /// 设置退出时是否保留数据文件；默认为不保留。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::PageSize;
+    /// use pebb_hib_fs::HibernatorConfig;
+    ///
+    /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 4)
+    ///     .unwrap()
+    ///     .with_retain_file(true);
+    /// assert!(cfg.retain_file());
+    /// ```
+    pub const fn with_retain_file(mut self, retain: bool) -> Self {
+        self.retain_file_ = retain;
+        self
+    }
+
+    /// 返回退出时是否保留数据文件。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::PageSize;
+    /// use pebb_hib_fs::HibernatorConfig;
+    ///
+    /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 4).unwrap();
+    /// assert!(!cfg.retain_file());
+    /// ```
+    pub const fn retain_file(self) -> bool {
+        self.retain_file_
     }
 }
 
@@ -105,7 +145,7 @@ impl HibernatorConfig {
 ///
 /// ```
 /// use pebb_mq::PageSize;
-/// use pebb_hib::HibernatorConfig;
+/// use pebb_hib_fs::HibernatorConfig;
 ///
 /// let err = HibernatorConfig::new(PageSize::Z1KB, 2).unwrap_err();
 /// assert!(err.to_string().contains("at least 3"));

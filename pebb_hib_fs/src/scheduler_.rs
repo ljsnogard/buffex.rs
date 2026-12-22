@@ -7,7 +7,7 @@ use core::{mem::MaybeUninit, ptr::NonNull, slice, task::Waker};
 use std::{
     alloc::{Allocator, Layout},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
+    path::PathBuf,
     ptr,
 };
 
@@ -33,8 +33,9 @@ use crate::{
 pub(crate) struct WorkerArgs_<A> {
     pub(crate) control_: SendPtr_<SharedPage_>,
     pub(crate) alloc_: SendPtr_<A>,
-    pub(crate) path_: SendPtr_<Path>,
+    pub(crate) path_: PathBuf,
     pub(crate) init_: SendPtr_<InitSignal_>,
+    pub(crate) retain_file_: bool,
 }
 
 /// 对一页内存页数据区做定位读写的缓冲视图。
@@ -451,8 +452,9 @@ pub(crate) fn worker_main_<A: Allocator + Send + 'static>(args: WorkerArgs_<A>) 
     let WorkerArgs_ {
         control_: control,
         alloc_: alloc_ptr,
-        path_: path_ptr,
+        path_: path,
         init_: init,
+        retain_file_,
     } = args;
     // SAFETY: 创建流程在把参数交给工作线程后不会再使用这些地址；控制页与分配器
     // 槽位在初始化信号前一直有效。
@@ -465,8 +467,6 @@ pub(crate) fn worker_main_<A: Allocator + Send + 'static>(args: WorkerArgs_<A>) 
     let opened = catch_unwind(AssertUnwindSafe(
         || -> Result<(Runtime, File), HibernatorError> {
             let runtime = Runtime::new().map_err(HibernatorError::from)?;
-            // SAFETY: 调用方在收到初始化信号前一直持有路径参数。
-            let path = unsafe { &*path_ptr.get_() };
             let file = runtime
                 .block_on(async {
                     OpenOptions::new()
@@ -474,7 +474,7 @@ pub(crate) fn worker_main_<A: Allocator + Send + 'static>(args: WorkerArgs_<A>) 
                         .write(true)
                         .create(true)
                         .truncate(true)
-                        .open(path)
+                        .open(&path)
                         .await
                 })
                 .map_err(HibernatorError::from)?;
@@ -488,6 +488,10 @@ pub(crate) fn worker_main_<A: Allocator + Send + 'static>(args: WorkerArgs_<A>) 
             unsafe { signal_init_(init, Result::Ok(())) };
             runtime.block_on(run_scheduler_(file, control));
             drop(runtime);
+            if !retain_file_ {
+                // 文件句柄已随 `run_scheduler_` 结束释放；删除失败不影响线程退出。
+                let _ = std::fs::remove_file(&path);
+            }
             // SAFETY: 调度循环只在外部引用归零时退出，所有句柄与 Page 都已释放。
             unsafe { cleanup_pages_(control, alloc) };
         }

@@ -38,11 +38,11 @@ assert_eq!(read_seg.least_count(), 3);
 `try_write` / `try_read` 在需要异步淘汰或等待数据时返回 `Stuffed` / `Drained`，
 不阻塞。
 
-使用文件 hibernator（需要 `pebb_hib` crate）：
+使用文件 hibernator（需要 `pebb_hib_fs` crate）：
 
 ```rust
 use pebb_mq::{PageLayout, PageSize, Pebb, PebbConfig};
-use pebb_hib::{Hibernator, HibernatorConfig};
+use pebb_hib_fs::{Hibernator, HibernatorConfig};
 
 let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB)?;
 let hib = Hibernator::create(

@@ -1,10 +1,10 @@
 [package]
-name = "pebb_hib"
+name = "pebb_hib_fs"
 version = "0.1.0"
 edition = "2024"
 
 authors = ["lino <lino_snsalias@outlook.com>"]
-description = "使用 compio 异步文件 API 为 buffex PEBB 提供冷页暂存的 hibernator 实现。"
+description = "在文件系统上为 PEBB 流数据提供冷页保存和重放的 compio hibernator 实现。"
 repository = "https://github.com/ljsnogard/buffex"
 keywords = ["buffer", "pebb", "hibernator", "io"]
 categories = ["algorithms", "filesystem"]

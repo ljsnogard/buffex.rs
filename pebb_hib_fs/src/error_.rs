@@ -12,7 +12,7 @@ use pebb_mq::PageNo;
 /// # Examples
 ///
 /// ```
-/// use pebb_hib::HibernatorError;
+/// use pebb_hib_fs::HibernatorError;
 ///
 /// let err = HibernatorError::Closed;
 /// assert_eq!(err.to_string(), "hibernator writer is closed");

@@ -24,6 +24,9 @@
 //!   由构造时传入的 [`pebb_mq::PageLayout`] 描述，返回页的字节起点满足该对齐。
 //! * 写入页按页号顺序提交；已提交页在 hibernator 存续期间保留在文件中。
 //!   `set_retain_floor` 当前只记录提示，不用于删除外存数据。
+//! * 数据文件路径由调用方传入，父目录必须存在；文件以创建+截断模式打开。
+//!   默认在最后一个 hibernator 句柄（及借出页）释放、I/O 线程退出时删除该文件；
+//!   通过 [`HibernatorConfig::with_retain_file`] 设为 `true` 可保留文件。
 //! * `Hibernator::create` 是同步构造：它在后台线程内用 compio 打开文件并阻塞
 //!   到打开完成；不要求调用线程处于 compio runtime 内。线程、compio runtime
 //!   和文件对象自身的 OS/运行时开销不属于页分配纪律的范围。

@@ -45,9 +45,9 @@
   `PebbSegmRef` 仍 pin 页到 Drop。验证与公共 API 提醒见 issue 评论。
 - [#5](https://github.com/ljsnogard/buffex.rs/issues/5)
   `pebb_mq: 高水位时淘汰旧页还是绕过新页（缓存准入与多读者调度）`
-  — **OPEN / 待讨论**。把高水位下“淘汰有读者旧页 vs 新页直接交给 hibernator”
-  归为带绕过的缓存替换/准入问题；多 reader 时对应多未来引用、加权/区间缓存
-  模型，分析见 issue。
+  — **OPEN / 已实现，待评审**。`feat/pebb-mq-bypass` 分支实现基于 reader 游标
+  next-use 的准入/绕过与 hibernator 顺序持久化；`buffex_hibernator` 同分支重命名为
+  `pebb_hib`。设计、测试与 synthetic 对比结果见 issue 评论。
 
 
 ## 文件命名与写作约定

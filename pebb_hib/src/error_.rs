@@ -35,17 +35,17 @@ pub enum HibernatorError {
         /// 至少需要的字节数。
         needed: usize,
     },
-    /// 被暂存的元素是零大小类型。
+    /// 元素是零大小类型（由 PEBB 构造路径拒绝；hibernator 本身不再产生该错误）。
     ZeroSizedItem,
     /// 内存页分配失败。
     AllocationFailed,
     /// 页规格尚未设置或无法计算字节布局。
     InvalidLayout,
-    /// 写入的页元素数与上游页容量不一致。
+    /// 写入的页数据字节数与上游 `PageLayout::bytes` 不一致。
     InvalidPageLength {
-        /// 上游页容量。
+        /// 上游页数据字节数。
         expected: usize,
-        /// 实际传入的元素数。
+        /// 实际传入的字节数。
         got: usize,
     },
     /// 页号不连续。
@@ -55,11 +55,11 @@ pub enum HibernatorError {
         /// 实际传入的页号。
         got: PageNo,
     },
-    /// 一次返回无法连续提供 `Demand.min()` 要求的数量。
+    /// 一次返回无法连续提供 `Demand.min()` 要求的字节数。
     DemandTooLarge {
-        /// 需要连续提供的元素数。
+        /// 需要连续提供的字节数。
         required: usize,
-        /// 单个 hibernator 内存页能提供的元素数。
+        /// 单个 hibernator 内存页能提供的字节数。
         capacity: usize,
     },
     /// 页号到文件偏移的转换溢出。
@@ -111,7 +111,7 @@ impl fmt::Display for HibernatorError {
             }
             HibernatorError::DemandTooLarge { required, capacity } => write!(
                 f,
-                "hibernator cannot provide {required} contiguous items, one memory page holds {capacity}"
+                "hibernator cannot provide {required} contiguous bytes, one memory page holds {capacity}"
             ),
             HibernatorError::OffsetOverflow => {
                 write!(f, "hibernator page offset overflow")

@@ -9,7 +9,8 @@ use std::{
 };
 
 use pebb_mq::{
-    PageSize, PageSpec, Pebb, PebbConsumerError, TrHibernator, TrHibernatorRead, TrHibernatorWrite,
+    PageLayout, PageSize, Pebb, PebbConsumerError, TrHibernator, TrHibernatorRead,
+    TrHibernatorWrite,
 };
 
 use buffex::x_deps::{
@@ -49,58 +50,58 @@ impl Drop for TempFile_ {
     }
 }
 
-async fn write_page_<T>(
-    writer: &mut HibernatorWriter<T>,
+async fn write_page_(
+    writer: &mut HibernatorWriter,
     page: u64,
-    data: &[T],
-) -> Result<(), HibernatorError>
-where
-    T: Clone,
-{
+    data: &[u8],
+) -> Result<(), HibernatorError> {
     TrHibernatorWrite::write_page_async(writer, page, data).await
 }
 
-async fn read_page_<T>(
-    reader: &HibernatorReader<T>,
+async fn read_page_(
+    reader: &HibernatorReader,
     page: u64,
     offset: usize,
     demand: &Demand<usize>,
-) -> SomeOf<HibernatorPage<T>, PebbConsumerError<HibernatorError>>
-where
-    T: Clone,
-{
+) -> SomeOf<HibernatorPage, PebbConsumerError<HibernatorError>> {
     TrHibernatorRead::read_page_async(reader, page, offset, demand).await
 }
 
 fn assert_send_<T: Send>(_: &T) {}
 
-fn create_hib_(temp: &TempFile_, memory_pages: usize) -> Hibernator<u8> {
-    Hibernator::<u8>::create(
+fn bytes_of_<T>(data: &[T]) -> &[u8] {
+    // SAFETY: 测试只对无 padding 的标量类型使用该辅助函数；字节长度覆盖整个切片。
+    unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), core::mem::size_of_val(data)) }
+}
+
+fn create_hib_(temp: &TempFile_, memory_pages: usize, layout: PageLayout) -> Hibernator {
+    Hibernator::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z1KB, memory_pages).expect("valid config"),
+        layout,
     )
     .expect("hibernator creation")
 }
 
 /// 测试目标：验证句柄与 `Pebb` 类型具备跨线程所需的 `Send`/`Sync` 能力。
-/// - 手段：在编译期对 `Hibernator`、读写句柄、`Page` 和 `Pebb<u8, Hibernator<u8>>`
+/// - 手段：在编译期对 `Hibernator`、读写句柄、`Page` 和 `Pebb<u8, Hibernator>`
 ///   做 `Send + Sync` 约束断言。
 /// - 判断：断言能够编译通过，说明 hibernator 不把整个 PEBB 限制在单一线程。
 ///
 /// Validate that the hibernator handles, pages, and a PEBB parametrized by the
 /// hibernator satisfy `Send + Sync`.
 /// - Means: compile-time assertions for `Hibernator`, writer/reader handles,
-///   `Page`, and `Pebb<u8, Hibernator<u8>>`.
+///   `Page`, and `Pebb<u8, Hibernator>`.
 /// - Criteria: the assertions compile, showing the PEBB is not constrained to a
 ///   single thread.
 #[test]
 fn handles_and_pebb_are_send_sync_() {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Hibernator<u8>>();
-    assert_send_sync::<HibernatorWriter<u8>>();
-    assert_send_sync::<HibernatorReader<u8>>();
-    assert_send_sync::<HibernatorPage<u8>>();
-    assert_send_sync::<Pebb<u8, Hibernator<u8>>>();
+    assert_send_sync::<Hibernator>();
+    assert_send_sync::<HibernatorWriter>();
+    assert_send_sync::<HibernatorReader>();
+    assert_send_sync::<HibernatorPage>();
+    assert_send_sync::<Pebb<u8, Hibernator>>();
 }
 
 /// 测试目标：验证 `Demand.min`/`max`、页内偏移与页尾短交付在冷页路径上的行为。
@@ -122,8 +123,8 @@ fn handles_and_pebb_are_send_sync_() {
 #[compio::test]
 async fn demand_offsets_and_page_tail_() {
     let temp = TempFile_::new_("demand");
-    let hib = create_hib_(&temp, 3);
-    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let hib = create_hib_(&temp, 3, PageLayout::new(2048, 1));
+    let (mut writer, reader) = hib.split(PageLayout::new(2048, 1));
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
     write_page_(&mut writer, 0, &data)
         .await
@@ -194,8 +195,8 @@ async fn demand_offsets_and_page_tail_() {
 #[compio::test]
 async fn borrowed_pages_occupy_memory_pages_() {
     let temp = TempFile_::new_("pin");
-    let hib = create_hib_(&temp, 4);
-    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let hib = create_hib_(&temp, 4, PageLayout::new(2048, 1));
+    let (mut writer, reader) = hib.split(PageLayout::new(2048, 1));
     let page_data =
         |tag: u8| -> Vec<u8> { (0..2048u32).map(|i| ((i % 251) as u8) ^ tag).collect() };
     let d0 = page_data(1);
@@ -255,8 +256,8 @@ async fn borrowed_pages_occupy_memory_pages_() {
 #[compio::test]
 async fn writer_and_readers_run_on_multiple_threads_() {
     let temp = TempFile_::new_("threads");
-    let hib = create_hib_(&temp, 4);
-    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let hib = create_hib_(&temp, 4, PageLayout::new(2048, 1));
+    let (mut writer, reader) = hib.split(PageLayout::new(2048, 1));
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
     let write_data = data.clone();
     std::thread::scope(|scope| {
@@ -292,50 +293,64 @@ async fn writer_and_readers_run_on_multiple_threads_() {
     assert_eq!(hits, 4);
 }
 
-/// 测试目标：验证非 `u8` 元素的对齐、元素页码与页内偏移换算。
-/// - 手段：以 `u32` 为元素写入 256 个元素的一页，hibernator 页为 1KiB；分别从
-///   偏移 0、4、8 读取并检查元素值。
-/// - 判断：每次返回的 `u32` 数量与内容完全符合预期，且返回切片按 `u32` 对齐可访问。
+/// 测试目标：验证非 `u8` 元素布局下的字节偏移与返回页对齐。
+/// - 手段：以 `PageLayout::new(1024, 4)` 写入 256 个 `u32` 的一页，hibernator
+///   页为 1KiB；分别从字节偏移 0、16、32 读取 64 字节并检查元素值。
+/// - 判断：每次返回的字节与对应 `u32` 切片逐字节一致，且返回页地址按
+///   `align_of::<u32>()` 对齐。
 ///
 /// Validate alignment and item-index arithmetic for a non-`u8` element type.
 /// - Means: write a page of 256 `u32` items with 1KiB hibernator pages, then read
-///   at offsets 0, 4, and 8 and inspect the values.
-/// - Criteria: each returned `u32` count and value matches expectation, and the
-///   returned slice is accessible with `u32` alignment.
+///   at byte offsets 0, 16, and 32 and inspect the values.
+/// - Criteria: each returned byte slice matches the corresponding `u32` data,
+///   and the returned page address is aligned for `u32`.
 #[compio::test]
 async fn typed_items_keep_alignment_() {
     let temp = TempFile_::new_("typed");
-    let hib = Hibernator::<u32>::create(
+    let hib = Hibernator::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z1KB, 3).expect("valid config"),
+        PageLayout::new(1024, 4),
     )
     .expect("hibernator creation");
-    let (mut writer, reader) = hib.split(PageSpec::new(256));
+    let (mut writer, reader) = hib.split(PageLayout::new(1024, 4));
     let data: Vec<u32> = (0..256u32).map(|i| 1000 + i).collect();
-    write_page_(&mut writer, 0, &data)
+    write_page_(&mut writer, 0, bytes_of_(&data))
         .await
         .expect("write page");
 
-    let demand = Demand::no_more_than(16);
+    let demand = Demand::no_more_than(64);
     let page = read_page_(&reader, 0, 0, &demand)
         .await
         .pick_left()
         .expect("read head");
-    assert_eq!(page.as_ref(), &data[..16]);
+    assert_eq!(
+        page.as_ref().as_ptr() as usize % core::mem::align_of::<u32>(),
+        0
+    );
+    assert_eq!(page.as_ref(), bytes_of_(&data[..16]));
     drop(page);
 
-    let page = read_page_(&reader, 0, 4, &demand)
+    let page = read_page_(&reader, 0, 16, &demand)
         .await
         .pick_left()
         .expect("read middle");
-    assert_eq!(page.as_ref(), &data[4..20]);
+    assert_eq!(
+        page.as_ref().as_ptr() as usize % core::mem::align_of::<u32>(),
+        0
+    );
+    assert_eq!(page.as_ref(), bytes_of_(&data[4..20]));
     drop(page);
 
-    let page = read_page_(&reader, 0, 8, &demand)
+    let page = read_page_(&reader, 0, 32, &demand)
         .await
         .pick_left()
         .expect("read later offset");
-    assert_eq!(page.as_ref(), &data[8..24]);
+    assert_eq!(
+        page.as_ref().as_ptr() as usize % core::mem::align_of::<u32>(),
+        0
+    );
+    assert_eq!(page.as_ref(), bytes_of_(&data[8..24]));
     drop(page);
 }
 
@@ -353,8 +368,8 @@ async fn typed_items_keep_alignment_() {
 #[compio::test]
 async fn close_keeps_committed_pages_and_rejects_writes_() {
     let temp = TempFile_::new_("close");
-    let hib = create_hib_(&temp, 3);
-    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let hib = create_hib_(&temp, 3, PageLayout::new(2048, 1));
+    let (mut writer, reader) = hib.split(PageLayout::new(2048, 1));
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
     write_page_(&mut writer, 0, &data)
         .await
@@ -389,14 +404,14 @@ async fn close_keeps_committed_pages_and_rejects_writes_() {
 
 /// 测试目标：验证写端页号/长度校验与立即取消路径。
 /// - 手段：先以已取消的令牌发起第 0 页写入，再正常写入第 0 页；随后尝试写入
-///   长度为 2047 的第 1 页与跳过顺序直接写入第 2 页；最后以已取消令牌读取第 0 页。
+///   长度为 2047 字节的第 1 页与跳过顺序直接写入第 2 页；最后以已取消令牌读取第 0 页。
 /// - 判断：取消的写入返回 `Cancelled` 且不提交页；短页返回 `InvalidPageLength`；
 ///   跳页返回 `UnexpectedPage`；取消的读取返回 `PebbConsumerError::Cancelled`；
 ///   正常写入后的页可读取。
 ///
 /// Validate writer page/length checks and immediately cancelled operations.
 /// - Means: attempt page 0 with a cancelled token, then write page 0 normally;
-///   attempt page 1 with 2047 items and page 2 out of order; finally read page 0
+///   attempt page 1 with 2047 bytes and page 2 out of order; finally read page 0
 ///   through a cancelled token.
 /// - Criteria: the cancelled write returns `Cancelled` and commits nothing; the
 ///   short page returns `InvalidPageLength`; the skipped page returns
@@ -405,8 +420,8 @@ async fn close_keeps_committed_pages_and_rejects_writes_() {
 #[compio::test]
 async fn validation_and_immediate_cancellation_() {
     let temp = TempFile_::new_("validate");
-    let hib = create_hib_(&temp, 3);
-    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let hib = create_hib_(&temp, 3, PageLayout::new(2048, 1));
+    let (mut writer, reader) = hib.split(PageLayout::new(2048, 1));
     let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
 
     let write_future =
@@ -454,6 +469,40 @@ async fn validation_and_immediate_cancellation_() {
     assert_eq!(page.as_ref(), &data[..8]);
 }
 
+/// 测试目标：验证构造布局与 `split` 布局不一致时不会按错误对齐或长度解释字节。
+/// - 手段：以 `PageLayout::new(2048, 1)` 构造 hibernator，却用
+///   `PageLayout::new(1024, 1)` 拆分；随后分别尝试写入与读取。
+/// - 判断：写入返回 `InvalidLayout`，读取返回
+///   `PebbConsumerError::Hibernator(InvalidLayout)`。
+///
+/// Validate that a layout mismatch between construction and split is rejected
+/// instead of interpreting bytes with the wrong length or alignment.
+/// - Means: construct the hibernator with PageLayout::new(2048, 1) but split
+///   it with PageLayout::new(1024, 1), then attempt a write and a read.
+/// - Criteria: the write returns InvalidLayout and the read returns
+///   PebbConsumerError::Hibernator(InvalidLayout).
+#[compio::test]
+async fn mismatched_split_layout_reports_invalid_layout_() {
+    let temp = TempFile_::new_("layout-mismatch");
+    let hib = create_hib_(&temp, 3, PageLayout::new(2048, 1));
+    let (mut writer, reader) = hib.split(PageLayout::new(1024, 1));
+    let data = vec![0u8; 1024];
+    let err = write_page_(&mut writer, 0, &data)
+        .await
+        .expect_err("mismatched layout write must fail");
+    assert_eq!(err, HibernatorError::InvalidLayout);
+
+    let demand = Demand::no_more_than(8);
+    let err = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_right()
+        .expect("mismatched layout read must fail");
+    assert_eq!(
+        err,
+        PebbConsumerError::Hibernator(HibernatorError::InvalidLayout)
+    );
+}
+
 static PROBE_ALLOCS_: AtomicUsize = AtomicUsize::new(0);
 static PROBE_BAD_: AtomicUsize = AtomicUsize::new(0);
 static PROBE_PAGE_: AtomicUsize = AtomicUsize::new(0);
@@ -497,9 +546,10 @@ fn allocator_only_receives_full_page_requests_() {
     PROBE_BAD_.store(0, Ordering::SeqCst);
     PROBE_PAGE_.store(4096, Ordering::SeqCst);
     let temp = TempFile_::new_("alloc");
-    let _hib = Hibernator::<u8, ProbeAlloc_>::create_in(
+    let _hib = Hibernator::<ProbeAlloc_>::create_in(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z4KB, 5).expect("valid config"),
+        PageLayout::new(2048, 1),
         ProbeAlloc_,
     )
     .expect("hibernator creation");

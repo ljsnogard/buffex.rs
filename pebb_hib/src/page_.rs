@@ -1,67 +1,55 @@
-//! 从 hibernator 借出的冷页视图。
+//! 从 hibernator 借出的冷页字节视图。
 
-use core::marker::PhantomData;
+use crate::state_::PageView_;
 
-use crate::{frame_::frame_data_offset_, state_::PageView_};
-
-/// 一页从 hibernator 内存页窗口借出的只读数据。
+/// 一页从 hibernator 内存页窗口借出的只读字节数据。
 ///
-/// `Page` 持有窗口的 pin 与控制页引用；只要它还没有 drop，对应内存页就不能被
-/// 调度线程复用，控制页也不会被释放。`Page` 是对原始字节的视图，保留写入时的
-/// 元素布局与对齐，hibernator 不解释 `T` 的内容。
-///
-/// 当 `T: Send + Sync` 时，`Page` 可以随任务在线程间移动或共享；否则只能在
-/// 单线程上下文使用。
+/// `HibernatorPage` 持有窗口的 pin 与控制页引用；只要它还没有 drop，对应内存页
+/// 就不能被调度线程复用，控制页也不会被释放。视图起点已按上游 `PageLayout`
+/// 的对齐要求对齐，但字节如何解释成元素类型由上层 `Pebb<T>` 负责。
 ///
 /// # Examples
 ///
 /// ```
 /// use pebb_hib::HibernatorPage;
 ///
-/// fn accepts_page<T>(page: HibernatorPage<T>) -> HibernatorPage<T> {
+/// fn accepts_page(page: HibernatorPage) -> HibernatorPage {
 ///     page
 /// }
 ///
-/// let _ = accepts_page::<u8>;
+/// let _ = accepts_page;
 /// ```
-pub struct HibernatorPage<T> {
+pub struct HibernatorPage {
     pub(crate) view_: PageView_,
-    pub(crate) _marker_: PhantomData<T>,
 }
 
-impl<T> HibernatorPage<T> {
+impl HibernatorPage {
     pub(crate) fn new_(view: PageView_) -> Self {
-        HibernatorPage {
-            view_: view,
-            _marker_: PhantomData,
-        }
+        HibernatorPage { view_: view }
     }
 }
 
-impl<T> AsRef<[T]> for HibernatorPage<T> {
-    fn as_ref(&self) -> &[T] {
-        let item_size = core::mem::size_of::<T>();
-        let start_bytes = self.view_.offset_.saturating_mul(item_size);
+impl AsRef<[u8]> for HibernatorPage {
+    fn as_ref(&self) -> &[u8] {
         // SAFETY:
-        // - 页帧按 `T` 的对齐要求分配，数据区起点按 `T` 对齐；
-        // - 视图偏移以元素为单位，因此起点与 `T` 对齐兼容；
-        // - 数据区在视图存续期间被 pin 住，不会被调度线程重写；
+        // - `frame_` 在视图 pin 期间不会被调度线程复用；
+        // - `data_offset_` 按上游布局对齐计算，帧基址也满足该对齐；
+        // - `offset_` 与 `len_` 都在该窗口的数据字节范围内；
         // - 返回引用的生命周期绑定到 `&self`。
         unsafe {
-            let base = self
+            let data = self
                 .view_
                 .frame_
                 .as_ptr()
                 .cast::<u8>()
-                .add(frame_data_offset_::<T>());
-            let ptr = base.add(start_bytes).cast::<T>();
-            core::slice::from_raw_parts(ptr, self.view_.len_)
+                .add(self.view_.data_offset_);
+            core::slice::from_raw_parts(data.add(self.view_.offset_), self.view_.len_)
         }
     }
 }
 
-// SAFETY: `Page` 只暴露共享只读的 `T` 数据；`T: Send + Sync` 时跨线程移动或
-// 共享该视图不会把非线程安全的 `T` 值带到其他线程。视图内部通过 pin 与控制页
-// 引用保证页内存和控制页在它存续期间有效，Drop 只做加锁计数归还。
-unsafe impl<T: Send + Sync> Send for HibernatorPage<T> {}
-unsafe impl<T: Send + Sync> Sync for HibernatorPage<T> {}
+// SAFETY: `HibernatorPage` 只暴露共享只读字节；字节数据不包含线程本地状态。
+// 视图内部通过 pin 与控制页引用保证页内存和控制页在它存续期间有效，Drop 只做
+// 加锁计数归还。
+unsafe impl Send for HibernatorPage {}
+unsafe impl Sync for HibernatorPage {}

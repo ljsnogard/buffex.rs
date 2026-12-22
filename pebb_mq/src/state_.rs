@@ -27,7 +27,8 @@ use bumplist_alloc::{BigPage, BumpListAlloc, MostFullFirst, PageSize as MetaPage
 use super::{
     config_::{PebbConfig, PebbConfigError, validate_page_size_},
     error_::PebbConsumerError,
-    hib_::{Blackhole, PageSpec, TrHibernator, TrHibernatorRead},
+    hib_::{Blackhole, PageLayout, TrHibernator, TrHibernatorRead},
+    item_::PebbItem,
     page_::{
         AttachError, FREE_PAGE_, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED,
         STATE_EVICTING, STATE_MASK, STATE_SEALED, STATE_WRITING, init_new_page_header_,
@@ -67,7 +68,7 @@ const fn page_data_offset_<T>() -> usize {
 ///
 /// 除 `page_size` 外，其余量都由 `T` 与 `PageHeader` 在编译期确定；这里只做
 /// 一次运行时校验，不额外保存几何对象。
-fn page_capacity_<T>(page_size: usize) -> Result<usize, PebbConfigError> {
+pub(crate) fn page_capacity_<T>(page_size: usize) -> Result<usize, PebbConfigError> {
     let item_size = core::mem::size_of::<T>();
     if item_size == 0 {
         return Err(PebbConfigError::ZeroSizedItem);
@@ -110,7 +111,7 @@ pub(crate) enum PageClass<T> {
 
 pub(crate) struct CoreState<T>
 where
-    T: Clone,
+    T: PebbItem,
 {
     frames_head_: Option<NonNull<PageHeader>>,
     frame_count_: usize,
@@ -139,7 +140,7 @@ where
 
 impl<T> CoreState<T>
 where
-    T: Clone,
+    T: PebbItem,
 {
     fn new_(config: PebbConfig) -> Self {
         CoreState {
@@ -881,8 +882,8 @@ where
 /// ```
 pub struct Pebb<T = u8, H = Blackhole, A = Global>
 where
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     hib_writer_: UnsafeCell<H::Writer>,
@@ -922,8 +923,8 @@ where
 
 impl<T, H> Pebb<T, H, Global>
 where
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
 {
     /// 用全局分配器构造 PEBB。
     ///
@@ -946,8 +947,8 @@ where
 
 impl<T, H, A> Pebb<T, H, A>
 where
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     /// 用指定分配器构造 PEBB。
@@ -974,6 +975,8 @@ where
         let page_size = config.page_size_().bytes();
         validate_page_size_(config.page_size_())?;
         let capacity = page_capacity_::<T>(page_size)?;
+        let upstream_layout =
+            PageLayout::from_capacity_::<T>(capacity).ok_or(PebbConfigError::CapacityOverflow)?;
         let page_layout = CoreLayout::from_size_align(page_size, page_align_::<T>())
             .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
         let alloc = SharedAlloc_::new_(alloc).map_err(|_| {
@@ -986,7 +989,7 @@ where
                 .map_err(|_| PebbConfigError::MetadataAllocatorInitFailed {
                     page_size: META_PAGE_SIZE_.bytes(),
                 })?;
-        let (hib_writer, hib_reader) = hibernator.split(PageSpec::new(capacity));
+        let (hib_writer, hib_reader) = hibernator.split(upstream_layout);
         let core = CoreState::new_(config);
         let pebb: Self = Pebb {
             hib_writer_: UnsafeCell::new(hib_writer),
@@ -1403,8 +1406,8 @@ where
 
 impl<T, H, A> Drop for Pebb<T, H, A>
 where
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -1440,8 +1443,8 @@ where
 // 只有显式实现 Send/Sync，避免裸页帧指针被误认为自动线程安全。
 unsafe impl<T, H, A> Send for Pebb<T, H, A>
 where
-    T: Clone + Send + Sync,
-    H: TrHibernator<T>,
+    T: PebbItem + Send + Sync,
+    H: TrHibernator,
     H::Writer: Send,
     H::Reader: Send,
     A: Allocator + Send + Sync,
@@ -1450,8 +1453,8 @@ where
 
 unsafe impl<T, H, A> Sync for Pebb<T, H, A>
 where
-    T: Clone + Send + Sync,
-    H: TrHibernator<T>,
+    T: PebbItem + Send + Sync,
+    H: TrHibernator,
     H::Writer: Send,
     H::Reader: Send + Sync,
     A: Allocator + Send + Sync,

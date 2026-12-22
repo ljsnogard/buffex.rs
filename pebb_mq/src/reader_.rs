@@ -17,6 +17,7 @@ use anylr::{SomeOf, some_of::SomeLR};
 use super::{
     error_::PebbConsumerError,
     hib_::{TrHibernator, TrHibernatorRead},
+    item_::PebbItem,
     page_::{
         AttachError, PageHandle, PageNo, READER_MASK, STATE_EVICTED, STATE_EVICTING, STATE_MASK,
         STATE_SEALED, STATE_WRITING,
@@ -52,8 +53,8 @@ type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 pub struct PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     shared_: S,
@@ -64,8 +65,8 @@ where
 impl<S, T, H, A> PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     pub(crate) fn new_(shared: S) -> Result<Self, PebbConsumerError<H::Error>> {
@@ -356,8 +357,8 @@ where
 impl<S, T, H, A> Drop for PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -423,7 +424,7 @@ fn read_decision_locked_<T, E>(
     closed: bool,
 ) -> ReadDecisionOut_<T, E>
 where
-    T: Clone,
+    T: PebbItem,
 {
     let out = |decision_: ReadDecision_<T, E>,
                recycle_: Option<PageHandle<T>>,
@@ -627,6 +628,14 @@ where
     }
 }
 
+fn byte_demand_(demand: &Demand<usize>, item_size: usize) -> Demand<usize> {
+    let min = demand.min().unwrap_or(0).saturating_mul(item_size);
+    match demand.max() {
+        Option::Some(max) => Demand::between(min, max.saturating_mul(item_size)),
+        Option::None => Demand::at_least(min),
+    }
+}
+
 #[gen_may_cancel_future(PebbRead, pub, new(pub(super)))]
 async fn pebb_read_async<'f, S, T, H, A, K>(
     reader: &'f mut PebbReader<S, T, H, A>,
@@ -635,8 +644,8 @@ async fn pebb_read_async<'f, S, T, H, A, K>(
 ) -> SomeOf<PebbSegmRef<'f, S, T, H, A>, PebbConsumerError<H::Error>>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
     K: TrCancellationToken,
 {
@@ -658,10 +667,14 @@ where
                 return SomeOf::new_left(PebbSegmRef::new_hot_(slice, reader));
             }
             ReadDecision_::Cold { page_, offset_ } => {
+                let item_size = core::mem::size_of::<T>();
+                debug_assert!(item_size > 0, "PEBB rejects zero-sized item types");
+                let offset_bytes = offset_.saturating_mul(item_size);
+                let byte_demand = byte_demand_(demand, item_size);
                 let out = {
                     let pebb = reader.shared_ref_();
                     pebb.hib_reader_()
-                        .read_page_async(page_, offset_, demand)
+                        .read_page_async(page_, offset_bytes, &byte_demand)
                         .may_cancel_with(cancel.child_token())
                         .await
                 };
@@ -678,10 +691,8 @@ where
                         let cap = pebb.items_per_page_();
                         let remaining = cap.saturating_sub(offset_);
                         let max = demand.max().unwrap_or(usize::MAX);
-                        let take = core::cmp::min(
-                            core::cmp::min(page_data.as_ref().len(), remaining),
-                            max,
-                        );
+                        let available = page_data.as_ref().len() / item_size;
+                        let take = core::cmp::min(core::cmp::min(available, remaining), max);
                         if take == 0 {
                             return SomeOf::new_right(PebbConsumerError::Drained);
                         }
@@ -729,8 +740,8 @@ where
 impl<S, T, H, A> TrConsumerState for PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     /// 返回从当前 reader 游标到已生产末尾的逻辑剩余元素数，以及生产端是否关闭。
@@ -744,8 +755,8 @@ where
 impl<S, T, H, A> TrBuffTryRead<T> for PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     type SegmRef<'f>
@@ -763,8 +774,8 @@ where
 impl<S, T, H, A> TrBuffRead<T> for PebbReader<S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     type ReadAsync<'f>

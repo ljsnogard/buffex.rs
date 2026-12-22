@@ -17,7 +17,8 @@ use abs_buff::{
 };
 
 use super::{
-    hib_::TrHibernator, page_::PageHandle, reader_::PebbReader, state_::Pebb, writer_::PebbWriter,
+    hib_::TrHibernator, item_::PebbItem, page_::PageHandle, reader_::PebbReader, state_::Pebb,
+    writer_::PebbWriter,
 };
 
 fn non_empty_slice<T>(s: &&[T]) -> bool {
@@ -26,7 +27,7 @@ fn non_empty_slice<T>(s: &&[T]) -> bool {
 
 enum PageSource<'a, T, P>
 where
-    P: AsRef<[T]>,
+    P: AsRef<[u8]>,
 {
     Borrowed(&'a [T]),
     Owned { page_: P, len_: usize },
@@ -34,12 +35,30 @@ where
 
 impl<'a, T, P> PageSource<'a, T, P>
 where
-    P: AsRef<[T]>,
+    P: AsRef<[u8]>,
+    T: PebbItem,
 {
     fn as_slice_(&self) -> &[T] {
         match self {
             PageSource::Borrowed(s) => s,
-            PageSource::Owned { page_, len_ } => &page_.as_ref()[..*len_],
+            PageSource::Owned { page_, len_ } => {
+                let bytes = page_.as_ref();
+                let size = core::mem::size_of::<T>();
+                let needed = len_.checked_mul(size).unwrap_or(usize::MAX);
+                debug_assert!(
+                    needed <= bytes.len(),
+                    "hibernator page did not provide enough bytes for the requested items"
+                );
+                debug_assert_eq!(
+                    bytes.as_ptr() as usize % core::mem::align_of::<T>(),
+                    0,
+                    "hibernator page must satisfy the upstream PageLayout alignment"
+                );
+                // SAFETY: `PebbItem` 保证任意位模式都是合法 `T`；`TrHibernatorRead`
+                // 保证 `Page` 起点满足 `align_of::<T>()` 且在请求范围内提供足够
+                // 字节；`Pebb` 在构造本段时已按实际字节长度截断 item 数。
+                unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), *len_) }
+            }
         }
     }
 }
@@ -72,8 +91,8 @@ where
 pub struct PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     src_: PageSource<'a, T, H::Page>,
@@ -85,8 +104,8 @@ where
 impl<'a, S, T, H, A> PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     pub(crate) fn new_hot_(slice: &'a [T], reader: &'a mut PebbReader<S, T, H, A>) -> Self {
@@ -122,8 +141,8 @@ where
 impl<'a, S, T, H, A> Drop for PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -138,8 +157,8 @@ where
 impl<'a, S, T, H, A> TrSegmView for PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     type SlicesIter<'f>
@@ -167,8 +186,8 @@ where
 impl<'a, S, T, H, A> TrSegmRef<'a, T> for PebbSegmRef<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     type Reclaim<'f>
@@ -227,8 +246,8 @@ where
 pub struct PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     src_: &'a mut [MaybeUninit<T>],
@@ -243,8 +262,8 @@ where
 impl<'a, S, T, H, A> PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     pub(crate) fn new_(
@@ -269,8 +288,8 @@ where
 impl<'a, S, T, H, A> Drop for PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     fn drop(&mut self) {
@@ -281,8 +300,8 @@ where
 impl<'a, S, T, H, A> TrSegmView for PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     type SlicesIter<'f>
@@ -313,8 +332,8 @@ where
 impl<'a, S, T, H, A> TrSegmMut<'a, T> for PebbSegmMut<'a, S, T, H, A>
 where
     S: Borrow<Pebb<T, H, A>>,
-    T: Clone,
-    H: TrHibernator<T>,
+    T: PebbItem,
+    H: TrHibernator,
     A: Allocator + Send,
 {
     type Reclaim<'f>

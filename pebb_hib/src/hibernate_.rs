@@ -21,7 +21,7 @@ use anylr::SomeOf;
 use gen_mcf2::gen_may_cancel_future;
 
 use pebb_mq::{
-    PageNo, PageSpec, PebbConsumerError, TrHibernator, TrHibernatorRead, TrHibernatorWrite,
+    PageLayout, PageNo, PebbConsumerError, TrHibernator, TrHibernatorRead, TrHibernatorWrite,
 };
 
 use buffex::x_deps::{abs_buff, abs_cancel, anylr, gen_mcf2};
@@ -29,7 +29,9 @@ use buffex::x_deps::{abs_buff, abs_cancel, anylr, gen_mcf2};
 use crate::{
     config_::HibernatorConfig,
     error_::HibernatorError,
-    frame_::{FrameHeader_, align_up_, frame_data_offset_, init_frame_},
+    frame_::{
+        FrameHeader_, align_up_, frame_align_for_align_, frame_data_offset_for_align_, init_frame_,
+    },
     page_::HibernatorPage,
     scheduler_::{WorkerArgs_, cleanup_pages_, worker_main_},
     state_::{
@@ -52,7 +54,8 @@ use crate::{
 /// * 一个 hibernator 创建时申请 `memory_pages` 页 hibernator 自有页大小的内存：
 ///   1 页控制页、1 页写端暂存页、其余为读端缓存页；不会产生小块分配，也不使用
 ///   `Arc`/`Vec` 等小块容器；
-/// * `T` 的页面内容被当作原始字节保存，不解释元素语义；
+/// * 页内容被当作原始字节保存，不解释元素语义；元素布局由构造时传入的
+///   [`PageLayout`] 描述；
 /// * 文件按上游 PEBB 页号顺序追加，已提交页在 hibernator 存续期间保留；
 ///   `set_retain_floor` 目前只记录提示，不用于删除外存数据；
 /// * 线程/compio runtime 与分配器等 OS 资源的内部开销不在页分配纪律之内。
@@ -60,30 +63,27 @@ use crate::{
 /// # Examples
 ///
 /// ```no_run
-/// use pebb_mq::{PageSize, PageSpec, TrHibernator};
+/// use pebb_mq::{PageLayout, PageSize, TrHibernator};
 /// use pebb_hib::{Hibernator, HibernatorConfig};
 ///
-/// let hib = Hibernator::<u8>::create(
+/// let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).unwrap();
+/// let hib = Hibernator::create(
 ///     std::env::temp_dir().join("pebb-hib-doc-example"),
 ///     HibernatorConfig::new(PageSize::Z4KB, 8).unwrap(),
+///     layout,
 /// )
 /// .unwrap();
-/// let (_writer, _reader) = hib.split(PageSpec::new(64));
+/// let (_writer, _reader) = hib.split(layout);
 /// ```
-pub struct Hibernator<T, A = Global>
+pub struct Hibernator<A = Global>
 where
-    T: Clone,
     A: Allocator + Send,
 {
     shared_: PagePtr_,
-    _use_t_: PhantomData<T>,
     _use_a_: PhantomData<fn() -> A>,
 }
 
-impl<T> Hibernator<T, Global>
-where
-    T: Clone,
-{
+impl Hibernator<Global> {
     /// 使用全局分配器创建 hibernator。
     ///
     /// 本函数会启动一个专用 I/O 线程并在该线程内用 compio 打开文件；它阻塞到
@@ -92,26 +92,28 @@ where
     /// # Examples
     ///
     /// ```no_run
-    /// use pebb_mq::PageSize;
+    /// use pebb_mq::{PageLayout, PageSize};
     /// use pebb_hib::{Hibernator, HibernatorConfig};
     ///
-    /// let _hib = Hibernator::<u8>::create(
+    /// let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).unwrap();
+    /// let _hib = Hibernator::create(
     ///     std::env::temp_dir().join("pebb-hib-create-example"),
     ///     HibernatorConfig::new(PageSize::Z4KB, 8).unwrap(),
+    ///     layout,
     /// )
     /// .unwrap();
     /// ```
     pub fn create(
         path: impl AsRef<Path>,
         config: HibernatorConfig,
+        layout: PageLayout,
     ) -> Result<Self, HibernatorError> {
-        Self::create_in(path, config, Global)
+        Self::create_in(path, config, layout, Global)
     }
 }
 
-impl<T, A> Hibernator<T, A>
+impl<A> Hibernator<A>
 where
-    T: Clone,
     A: Allocator + Send + 'static,
 {
     /// 使用指定分配器创建 hibernator。
@@ -127,12 +129,14 @@ where
     ///
     /// ```no_run
     /// extern crate alloc;
-    /// use pebb_mq::PageSize;
+    /// use pebb_mq::{PageLayout, PageSize};
     /// use pebb_hib::{Hibernator, HibernatorConfig};
     ///
-    /// let _hib = Hibernator::<u8, std::alloc::Global>::create_in(
+    /// let layout = PageLayout::for_pebb::<u8>(PageSize::Z1KB).unwrap();
+    /// let _hib = Hibernator::<std::alloc::Global>::create_in(
     ///     std::env::temp_dir().join("pebb-hib-create-in-example"),
     ///     HibernatorConfig::new(PageSize::Z4KB, 8).unwrap(),
+    ///     layout,
     ///     std::alloc::Global,
     /// )
     /// .unwrap();
@@ -140,17 +144,19 @@ where
     pub fn create_in(
         path: impl AsRef<Path>,
         config: HibernatorConfig,
+        layout: PageLayout,
         alloc: A,
     ) -> Result<Self, HibernatorError> {
-        let item_size = size_of::<T>();
-        if item_size == 0 {
-            return Result::Err(HibernatorError::ZeroSizedItem);
+        if layout.bytes() == 0 || layout.align() == 0 || !layout.align().is_power_of_two() {
+            return Result::Err(HibernatorError::InvalidLayout);
         }
         let page_bytes = config.page_size().bytes();
-        let (frame_align, frame_offset, frame_items) =
-            frame_layout_for_::<T>(page_bytes).ok_or(HibernatorError::PageTooSmall {
+        let needed =
+            frame_data_offset_for_align_(frame_align_for_align_(layout.align())).saturating_add(1);
+        let (frame_align, frame_offset, frame_bytes) = frame_layout_for_(page_bytes, layout)
+            .ok_or(HibernatorError::PageTooSmall {
                 page_size: page_bytes,
-                needed: frame_data_offset_::<T>().saturating_add(item_size),
+                needed,
             })?;
         let control_align = align_of::<SharedPage_>().max(align_of::<A>());
         let a_offset = align_up_(size_of::<SharedPage_>(), align_of::<A>());
@@ -212,9 +218,8 @@ where
             page_bytes_: page_bytes,
             frame_align_: frame_align,
             frame_data_offset_: frame_offset,
-            frame_items_: frame_items,
-            item_size_: item_size,
-            upstream_items_per_page_: None,
+            frame_bytes_: frame_bytes,
+            layout_: layout,
             upstream_page_bytes_: None,
             all_frames_: all_frames,
             free_frames_: free_frames,
@@ -277,7 +282,6 @@ where
                         let shared = unsafe { PagePtr_::from_existing_(control_ptr) };
                         Result::Ok(Hibernator {
                             shared_: shared,
-                            _use_t_: PhantomData,
                             _use_a_: PhantomData,
                         })
                     }
@@ -304,29 +308,27 @@ unsafe fn free_allocated_frames_<A: Allocator>(
     }
 }
 
-impl<T: Clone, A> TrHibernator<T> for Hibernator<T, A>
+impl<A> TrHibernator for Hibernator<A>
 where
     A: Allocator + Send,
 {
     type Error = HibernatorError;
-    type Page = HibernatorPage<T>;
-    type Writer = HibernatorWriter<T>;
-    type Reader = HibernatorReader<T>;
+    type Page = HibernatorPage;
+    type Writer = HibernatorWriter;
+    type Reader = HibernatorReader;
 
-    fn split(self, spec: PageSpec) -> (Self::Writer, Self::Reader) {
+    fn split(self, layout: PageLayout) -> (Self::Writer, Self::Reader) {
         // SAFETY: 当前句柄持有一个外部引用，控制页有效。
         unsafe {
             let shared = self.shared_.ptr_().as_ref();
             let mut inner = lock_shared_(shared);
-            set_upstream_layout_(&mut inner, spec);
+            set_upstream_layout_(&mut inner, layout);
         }
         let writer = HibernatorWriter {
             shared_: self.shared_.clone_ref_(),
-            _marker_: PhantomData,
         };
         let reader = HibernatorReader {
             shared_: self.shared_.clone_ref_(),
-            _marker_: PhantomData,
         };
         // `self` 随后 drop，归还它持有的那一初始引用。
         (writer, reader)
@@ -344,11 +346,10 @@ where
 /// ```no_run
 /// use pebb_hib::HibernatorWriter;
 ///
-/// fn accepts_writer(_writer: HibernatorWriter<u8>) {}
+/// fn accepts_writer(_writer: HibernatorWriter) {}
 /// ```
-pub struct HibernatorWriter<T> {
+pub struct HibernatorWriter {
     shared_: PagePtr_,
-    _marker_: PhantomData<T>,
 }
 
 /// Hibernator 共享读端。
@@ -362,15 +363,14 @@ pub struct HibernatorWriter<T> {
 /// ```no_run
 /// use pebb_hib::HibernatorReader;
 ///
-/// fn accepts_reader(_reader: HibernatorReader<u8>) {}
+/// fn accepts_reader(_reader: HibernatorReader) {}
 /// ```
-pub struct HibernatorReader<T> {
+pub struct HibernatorReader {
     shared_: PagePtr_,
-    _marker_: PhantomData<T>,
 }
 
 #[cfg(test)]
-impl<T> HibernatorReader<T> {
+impl HibernatorReader {
     pub(crate) fn shared_(&self) -> &PagePtr_ {
         &self.shared_
     }
@@ -382,36 +382,31 @@ impl<T> HibernatorReader<T> {
 
 #[allow(clippy::needless_lifetimes)]
 #[gen_may_cancel_future(HibernatorWritePage, pub, new(pub(crate)))]
-async fn write_page_impl_<'f, T, K>(
-    writer: &'f mut HibernatorWriter<T>,
+async fn write_page_impl_<'f, K>(
+    writer: &'f mut HibernatorWriter,
     page: PageNo,
-    data: &'f [T],
+    data: &'f [u8],
     cancel: K,
 ) -> Result<(), HibernatorError>
 where
-    T: Clone,
     K: TrCancellationToken,
 {
     let shared_access = SharedAccess_::new_(writer.shared_.ptr_());
     // SAFETY: writer 持有控制页引用。
     let shared = unsafe { shared_access.as_ref_() };
-    let (items_per_page, item_size, page_bytes, frame_items, frame_offset) = {
+    let (page_bytes, frame_bytes, frame_offset) = {
         let inner = lock_shared_(shared);
         (
             inner
-                .upstream_items_per_page_
-                .ok_or(HibernatorError::InvalidLayout)?,
-            inner.item_size_,
-            inner
                 .upstream_page_bytes_
                 .ok_or(HibernatorError::InvalidLayout)?,
-            inner.frame_items_,
+            inner.frame_bytes_,
             inner.frame_data_offset_,
         )
     };
-    if data.len() != items_per_page {
+    if data.len() != page_bytes {
         return Result::Err(HibernatorError::InvalidPageLength {
-            expected: items_per_page,
+            expected: page_bytes,
             got: data.len(),
         });
     }
@@ -436,21 +431,16 @@ where
     let mut cancel_fut = pin!(cancel.cancellation());
     let mut chunk_start = 0usize;
     while chunk_start < data.len() {
-        let count = frame_items.min(data.len() - chunk_start);
-        if count == 0 {
+        let byte_len = frame_bytes.min(data.len() - chunk_start);
+        if byte_len == 0 {
             return Result::Err(HibernatorError::Internal);
         }
-        let byte_len = count
-            .checked_mul(item_size)
-            .ok_or(HibernatorError::OffsetOverflow)?;
         let page_bytes_u64 =
             u64::try_from(page_bytes).map_err(|_| HibernatorError::OffsetOverflow)?;
-        let item_size_u64 =
-            u64::try_from(item_size).map_err(|_| HibernatorError::OffsetOverflow)?;
         let chunk_u64 = u64::try_from(chunk_start).map_err(|_| HibernatorError::OffsetOverflow)?;
         let disk_offset = page
             .checked_mul(page_bytes_u64)
-            .and_then(|base| base.checked_add(chunk_u64.checked_mul(item_size_u64)?))
+            .and_then(|base| base.checked_add(chunk_u64))
             .ok_or(HibernatorError::OffsetOverflow)?;
 
         // 等写暂存页空闲并占用它。
@@ -476,10 +466,9 @@ where
             return Result::Err(HibernatorError::Internal);
         }
 
-        // SAFETY: 写暂存页已由本 future 独占；`chunk_start + count <= data.len()`。
+        // SAFETY: 写暂存页已由本 future 独占；`chunk_start + byte_len <= data.len()`。
         unsafe {
-            let src =
-                core::slice::from_raw_parts(data.as_ptr().add(chunk_start).cast::<u8>(), byte_len);
+            let src = &data[chunk_start..chunk_start + byte_len];
             let dst = frame.cast::<u8>().add(frame_offset);
             ptr::copy_nonoverlapping(src.as_ptr(), dst, byte_len);
         }
@@ -525,7 +514,7 @@ where
             Some(Result::Err(err)) => return Result::Err(err),
             None => return Result::Err(HibernatorError::Cancelled),
         }
-        chunk_start += count;
+        chunk_start += byte_len;
     }
 
     {
@@ -538,12 +527,11 @@ where
 
 #[allow(clippy::needless_lifetimes)]
 #[gen_may_cancel_future(HibernatorFlush, pub, new(pub(crate)))]
-async fn flush_impl_<'f, T, K>(
-    _writer: &'f mut HibernatorWriter<T>,
+async fn flush_impl_<'f, K>(
+    _writer: &'f mut HibernatorWriter,
     cancel: K,
 ) -> Result<(), HibernatorError>
 where
-    T: Clone,
     K: TrCancellationToken,
 {
     if cancel.is_cancelled() {
@@ -555,12 +543,11 @@ where
 
 #[allow(clippy::needless_lifetimes)]
 #[gen_may_cancel_future(HibernatorClose, pub, new(pub(crate)))]
-async fn close_impl_<'f, T, K>(
-    writer: &'f mut HibernatorWriter<T>,
+async fn close_impl_<'f, K>(
+    writer: &'f mut HibernatorWriter,
     cancel: K,
 ) -> Result<(), HibernatorError>
 where
-    T: Clone,
     K: TrCancellationToken,
 {
     if cancel.is_cancelled() {
@@ -573,16 +560,15 @@ where
     Result::Ok(())
 }
 
-impl<T: Clone> TrHibernatorWrite<T> for HibernatorWriter<T> {
+impl TrHibernatorWrite for HibernatorWriter {
     type Error = HibernatorError;
 
     type WritePageAsync<'f>
-        = HibernatorWritePageAsync<'f, 'f, T>
+        = HibernatorWritePageAsync<'f, 'f>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
-    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [T]) -> Self::WritePageAsync<'f>
+    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [u8]) -> Self::WritePageAsync<'f>
     where
         Self: 'f,
     {
@@ -594,10 +580,9 @@ impl<T: Clone> TrHibernatorWrite<T> for HibernatorWriter<T> {
     }
 
     type FlushAsync<'f>
-        = HibernatorFlushAsync<'f, 'f, T>
+        = HibernatorFlushAsync<'f, 'f>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
     where
@@ -615,10 +600,9 @@ impl<T: Clone> TrHibernatorWrite<T> for HibernatorWriter<T> {
     }
 
     type CloseAsync<'f>
-        = HibernatorCloseAsync<'f, 'f, T>
+        = HibernatorCloseAsync<'f, 'f>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
     where
@@ -633,9 +617,9 @@ impl<T: Clone> TrHibernatorWrite<T> for HibernatorWriter<T> {
 // ---------------------------------------------------------------------------
 
 struct ReadRequest_ {
-    required_: usize,
-    remaining_: usize,
-    max_items_: usize,
+    required_bytes_: usize,
+    remaining_bytes_: usize,
+    max_bytes_: usize,
 }
 
 fn validate_read_(
@@ -645,11 +629,6 @@ fn validate_read_(
     demand: &Demand<usize>,
 ) -> Result<ReadRequest_, PebbConsumerError<HibernatorError>> {
     let inner = lock_shared_(shared);
-    let items_per_page = inner
-        .upstream_items_per_page_
-        .ok_or(PebbConsumerError::Hibernator(
-            HibernatorError::InvalidLayout,
-        ))?;
     let page_bytes = inner
         .upstream_page_bytes_
         .ok_or(PebbConsumerError::Hibernator(
@@ -662,54 +641,48 @@ fn validate_read_(
             PebbConsumerError::Drained
         });
     }
-    if offset >= items_per_page {
+    if offset >= page_bytes {
         return Result::Err(PebbConsumerError::Drained);
     }
     if demand.is_empty() {
         return Result::Err(PebbConsumerError::Drained);
     }
-    let remaining = items_per_page - offset;
+    let remaining = page_bytes - offset;
     let min = demand.min().unwrap_or(0);
-    if min > items_per_page {
+    if min > page_bytes {
         return Result::Err(PebbConsumerError::Unsatisfiable);
     }
     let max = demand.max().unwrap_or(usize::MAX);
     if max == 0 {
         return Result::Err(PebbConsumerError::Drained);
     }
-    let max_items = max.min(remaining);
+    let max_bytes = max.min(remaining);
     let required = if min > remaining {
         remaining
     } else {
         min.max(1)
     };
-    if required == 0 || max_items == 0 {
+    if required == 0 || max_bytes == 0 {
         return Result::Err(PebbConsumerError::Drained);
     }
-    if required > max_items {
+    if required > max_bytes {
         return Result::Err(PebbConsumerError::Unsatisfiable);
     }
-    if required > inner.frame_items_ {
+    if required > inner.frame_bytes_ {
         return Result::Err(PebbConsumerError::Hibernator(
             HibernatorError::DemandTooLarge {
                 required,
-                capacity: inner.frame_items_,
+                capacity: inner.frame_bytes_,
             },
         ));
     }
     let page_bytes_u64 = u64::try_from(page_bytes)
         .map_err(|_| PebbConsumerError::Hibernator(HibernatorError::OffsetOverflow))?;
-    let item_size_u64 = u64::try_from(inner.item_size_)
-        .map_err(|_| PebbConsumerError::Hibernator(HibernatorError::OffsetOverflow))?;
     let offset_u64 = u64::try_from(offset)
         .map_err(|_| PebbConsumerError::Hibernator(HibernatorError::OffsetOverflow))?;
     if page
         .checked_mul(page_bytes_u64)
-        .and_then(|base| {
-            offset_u64
-                .checked_mul(item_size_u64)
-                .and_then(|delta| base.checked_add(delta))
-        })
+        .and_then(|base| base.checked_add(offset_u64))
         .is_none()
     {
         return Result::Err(PebbConsumerError::Hibernator(
@@ -717,23 +690,22 @@ fn validate_read_(
         ));
     }
     Result::Ok(ReadRequest_ {
-        required_: required,
-        remaining_: remaining,
-        max_items_: max_items,
+        required_bytes_: required,
+        remaining_bytes_: remaining,
+        max_bytes_: max_bytes,
     })
 }
 
 #[allow(clippy::needless_lifetimes)]
 #[gen_may_cancel_future(HibernatorReadPage, pub, new(pub(crate)))]
-async fn read_page_impl_<'f, T, K>(
-    reader: &'f HibernatorReader<T>,
+async fn read_page_impl_<'f, K>(
+    reader: &'f HibernatorReader,
     page: PageNo,
     offset: usize,
     demand: &'f Demand<usize>,
     cancel: K,
-) -> SomeOf<HibernatorPage<T>, PebbConsumerError<HibernatorError>>
+) -> SomeOf<HibernatorPage, PebbConsumerError<HibernatorError>>
 where
-    T: Clone,
     K: TrCancellationToken,
 {
     let shared_access = SharedAccess_::new_(reader.shared_.ptr_());
@@ -747,9 +719,9 @@ where
         shared_access.get_(),
         page,
         offset,
-        request.required_,
-        request.remaining_,
-        request.max_items_,
+        request.required_bytes_,
+        request.remaining_bytes_,
+        request.max_bytes_,
     );
     let mut cancel_fut = pin!(cancel.cancellation());
     let waited = poll_fn(|cx| {
@@ -786,15 +758,17 @@ where
     }
 }
 
-impl<T: Clone> TrHibernatorRead<T> for HibernatorReader<T> {
+// SAFETY: `HibernatorReader` 从构造时的 `PageLayout` 分配数据帧，数据区起点
+// 满足该布局的 align；返回的 `HibernatorPage` 暴露的字节范围与请求/缓存窗口
+// 一致。
+unsafe impl TrHibernatorRead for HibernatorReader {
     type Error = HibernatorError;
-    type Page = HibernatorPage<T>;
+    type Page = HibernatorPage;
 
     type ReadPageAsync<'f>
-        = HibernatorReadPageAsync<'f, 'f, T>
+        = HibernatorReadPageAsync<'f, 'f>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     fn read_page_async<'f>(
         &'f self,

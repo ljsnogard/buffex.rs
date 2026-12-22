@@ -7,7 +7,8 @@
 //! * reader 通过 [`TrHibernatorRead`] 请求某一页从页内偏移开始的数据；
 //! * 页号与页内偏移都以 PEBB 的上游页坐标为基准；hibernator 的磁盘页大小和
 //!   内部布局可以不同，由实现负责映射；
-//! * PEBB 向 hibernator 传入 [`PageSpec`]，显式告知上游页可容纳的元素数；
+//! * PEBB 向 hibernator 传入 [`PageLayout`]，显式告知上游页的数据字节数与
+//!   对齐要求；
 //! * PEBB 用 [`TrHibernatorRead::set_retain_floor`] 把“所有 reader 中最旧的
 //!   位置”作为保留提示送给 hibernator。
 //!
@@ -32,99 +33,162 @@ use abs_buff::{
 use abs_cancel::TrMayCancel;
 use anylr::SomeOf;
 
-use super::{error_::PebbConsumerError, page_::PageNo};
+use super::{
+    config_::{PageSize, PebbConfigError, validate_page_size_},
+    error_::PebbConsumerError,
+    item_::PebbItem,
+    page_::PageNo,
+    state_::page_capacity_,
+};
 
-/// 上游 PEBB 页规格：一页能容纳的元素个数。
+/// 上游 PEBB 页的数据布局：一页的数据字节数与元素对齐要求。
 ///
-/// PEBB 在拆分 hibernator 时通过这个值把上游页坐标告诉实现者。Hibernator
-/// 内部写入磁盘的页大小可以与此不同，但所有页号、页内偏移和返回数据都必须
-/// 按这个上游页规格解释。
+/// `bytes` 是一个上游 PEBB 页中元素数据的字节数（不包含 PEBB 自己的页头），
+/// `align` 是元素类型 `T` 的对齐要求。hibernator 只负责按字节保存和返回这段
+/// 数据；`T` 的解释与生命周期由 `Pebb<T>` 负责。
+///
+/// 一个 hibernator 只服务一个 PEBB，因此 `Hibernator` 在构造时就需要布局；
+/// `PageLayout::for_pebb::<T>` 可由 PEBB 页大小计算出正确的布局。
 ///
 /// # Examples
 ///
 /// ```
-/// use pebb_mq::PageSpec;
+/// use pebb_mq::{PageLayout, PageSize};
 ///
-/// let spec = PageSpec::new(64);
-/// assert_eq!(spec.items_per_page(), 64);
+/// let layout = PageLayout::for_pebb::<u32>(PageSize::Z4KB).unwrap();
+/// assert_eq!(layout.align(), core::mem::align_of::<u32>());
+/// assert!(layout.bytes() > 0);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PageSpec {
-    items_per_page_: usize,
+pub struct PageLayout {
+    bytes_: usize,
+    align_: usize,
 }
 
-impl PageSpec {
-    /// 构造上游 PEBB 页规格。
+impl PageLayout {
+    /// 以数据字节数与对齐要求构造上游页布局。
     ///
-    /// `items_per_page` 必须大于 0；PEBB 构造时传入的是已经校验过的单页容量。
+    /// 调用方需要保证 `bytes > 0`、`align` 是非零的 2 的幂，并与实际要写入的
+    /// 元素类型一致；由 PEBB 配置推导时请优先使用
+    /// [`for_pebb`](Self::for_pebb)。
     ///
     /// # Examples
     ///
     /// ```
-    /// use pebb_mq::PageSpec;
+    /// use pebb_mq::PageLayout;
     ///
-    /// assert_eq!(PageSpec::new(1).items_per_page(), 1);
+    /// let layout = PageLayout::new(2048, 1);
+    /// assert_eq!(layout.bytes(), 2048);
+    /// assert_eq!(layout.align(), 1);
     /// ```
-    pub const fn new(items_per_page: usize) -> Self {
-        PageSpec {
-            items_per_page_: items_per_page,
+    pub const fn new(bytes: usize, align: usize) -> Self {
+        PageLayout {
+            bytes_: bytes,
+            align_: align,
         }
     }
 
-    /// 返回单页最多容纳的元素数。
+    /// 返回一个上游 PEBB 页的数据字节数。
     ///
     /// # Examples
     ///
     /// ```
-    /// use pebb_mq::PageSpec;
+    /// use pebb_mq::PageLayout;
     ///
-    /// assert_eq!(PageSpec::new(8).items_per_page(), 8);
+    /// assert_eq!(PageLayout::new(8, 1).bytes(), 8);
     /// ```
-    pub const fn items_per_page(self) -> usize {
-        self.items_per_page_
+    pub const fn bytes(self) -> usize {
+        self.bytes_
+    }
+
+    /// 返回元素类型 `T` 的对齐要求。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::PageLayout;
+    ///
+    /// assert_eq!(PageLayout::new(8, 4).align(), 4);
+    /// ```
+    pub const fn align(self) -> usize {
+        self.align_
+    }
+
+    /// 计算元素类型 `T` 在给定 PEBB 页大小下的上游页布局。
+    ///
+    /// 返回的 `bytes` 是单页可容纳的元素数乘以 `size_of::<T>()`，`align` 是
+    /// `align_of::<T>()`。页大小、元素大小与对齐的合法性由本方法校验。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pebb_mq::{PageLayout, PageSize};
+    ///
+    /// let layout = PageLayout::for_pebb::<u64>(PageSize::Z1KB).unwrap();
+    /// assert_eq!(layout.align(), core::mem::align_of::<u64>());
+    /// assert_eq!(layout.bytes() % core::mem::size_of::<u64>(), 0);
+    /// ```
+    pub fn for_pebb<T: PebbItem>(page_size: PageSize) -> Result<Self, PebbConfigError> {
+        validate_page_size_(page_size)?;
+        let capacity = page_capacity_::<T>(page_size.bytes())?;
+        Self::from_capacity_::<T>(capacity).ok_or(PebbConfigError::CapacityOverflow)
+    }
+
+    /// 由单页元素容量与 `T` 的大小计算布局；供 PEBB 构造路径复用。
+    pub(crate) fn from_capacity_<T>(capacity: usize) -> Option<Self> {
+        let bytes = capacity.checked_mul(core::mem::size_of::<T>())?;
+        Option::Some(PageLayout {
+            bytes_: bytes,
+            align_: core::mem::align_of::<T>(),
+        })
     }
 }
 
-impl fmt::Display for PageSpec {
+impl fmt::Display for PageLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "PageSpec(items_per_page={})", self.items_per_page_)
+        write!(
+            f,
+            "PageLayout(bytes={}, align={})",
+            self.bytes_, self.align_
+        )
     }
 }
 
 /// Hibernator 的总入口：持有共享状态并在拆分时创建写端和读端。
 ///
 /// PEBB 构造时会把 hibernator 拆成唯一写端和至少一个读端，并传入上游页规格
-/// [`PageSpec`]。实现者应把共享状态放入写端/读端句柄（例如内部使用 `Arc`），
+/// [`PageLayout`]。实现者应把共享状态放入写端/读端句柄（例如内部使用 `Arc`），
 /// 因为总入口本身在拆分后会被消费掉。
 ///
 /// # Examples
 ///
 /// ```
-/// use pebb_mq::{Blackhole, PageSpec, TrHibernator};
+/// use pebb_mq::{Blackhole, PageLayout, TrHibernator};
 ///
 /// let (writer, reader) =
-///     TrHibernator::<u8>::split(Blackhole::new(), PageSpec::new(1));
+///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
 /// let _ = (writer, reader);
 /// ```
-pub trait TrHibernator<T: Clone>: Sized {
+pub trait TrHibernator: Sized {
     /// hibernator 自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
-    /// 读取操作返回的页数据；必须能按只读切片访问。
-    type Page: AsRef<[T]>;
+    /// 读取操作返回的页数据；以字节切片暴露，由 PEBB 按元素布局解释。
+    type Page: AsRef<[u8]>;
 
     /// 写端类型。PEBB 只持有并访问一个写端句柄。
-    type Writer: TrHibernatorWrite<T, Error = Self::Error>;
+    type Writer: TrHibernatorWrite<Error = Self::Error>;
 
     /// 读端类型。PEBB 内部共享一个读端句柄，供所有 reader 调用。
-    type Reader: TrHibernatorRead<T, Error = Self::Error, Page = Self::Page>;
+    type Reader: TrHibernatorRead<Error = Self::Error, Page = Self::Page>;
 
     /// 把 hibernator 拆成写端和读端，并告知上游 PEBB 页规格。
     ///
-    /// 页规格描述的是**上游 PEBB 页**，不是 hibernator 的磁盘页。实现者可以
+    /// 页规格描述的是**上游 PEBB 页的数据布局**，不是 hibernator 的磁盘页。实现者可以
     /// 在内部按自己的页大小重新组织，但对外必须接受 PEBB 的页号和页内偏移，
-    /// 返回同一上游页坐标下的数据。
-    fn split(self, spec: PageSpec) -> (Self::Writer, Self::Reader);
+    /// 返回同一上游页坐标下的数据。返回的 [`TrHibernator::Page`] 字节起点必须
+    /// 满足 `layout.align()` 对齐要求。
+    fn split(self, layout: PageLayout) -> (Self::Writer, Self::Reader);
 }
 
 /// Hibernator 写端接口。
@@ -139,7 +203,7 @@ pub trait TrHibernator<T: Clone>: Sized {
 /// use core::pin::pin;
 /// use core::task::{Context, Poll, Waker};
 ///
-/// use pebb_mq::{Blackhole, PageSpec, TrHibernator, TrHibernatorWrite};
+/// use pebb_mq::{Blackhole, PageLayout, TrHibernator, TrHibernatorWrite};
 ///
 /// fn block_on<F: IntoFuture>(fut: F) -> F::Output {
 ///     let mut cx = Context::from_waker(Waker::noop());
@@ -153,28 +217,28 @@ pub trait TrHibernator<T: Clone>: Sized {
 /// }
 ///
 /// let (mut writer, _reader) =
-///     TrHibernator::<u8>::split(Blackhole::new(), PageSpec::new(1));
-/// let _ = block_on(TrHibernatorWrite::<u8>::write_page_async(
+///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
+/// let _ = block_on(TrHibernatorWrite::write_page_async(
 ///     &mut writer, 0, &[1u8],
 /// ));
 /// ```
-pub trait TrHibernatorWrite<T: Clone> {
+pub trait TrHibernatorWrite {
     /// hibernator 写端自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
     /// 写入一页的 future。
     type WritePageAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     /// 写入一个完整的上游 PEBB 页。
     ///
-    /// `data` 长度是 PEBB 当前页容量，页号按上游 PEBB 页号传入。
+    /// `data` 长度是 PEBB 单页的数据字节数（由 [`PageLayout::bytes`] 给出），
+    /// 页号按上游 PEBB 页号传入。
     ///
     /// 取消安全契约：future 在就绪前被丢弃时，不得向读者暴露半页数据；调用方
     /// 会用同一页号重试整页写入。
-    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [T]) -> Self::WritePageAsync<'f>
+    fn write_page_async<'f>(&'f mut self, page: PageNo, data: &'f [u8]) -> Self::WritePageAsync<'f>
     where
         Self: 'f;
 
@@ -184,8 +248,7 @@ pub trait TrHibernatorWrite<T: Clone> {
     /// 刷新写端的 future。
     type FlushAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     /// 刷新写端（跨进程实现可能失败）。
     fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
@@ -198,8 +261,7 @@ pub trait TrHibernatorWrite<T: Clone> {
     /// 关闭写端的 future。
     type CloseAsync<'f>: TrMayCancel<'f, MayCancelOutput = Result<(), Self::Error>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     /// 关闭写端（封生产端）。
     fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
@@ -221,7 +283,7 @@ pub trait TrHibernatorWrite<T: Clone> {
 ///
 /// use abs_buff::Demand;
 /// use pebb_mq::{
-///     Blackhole, PageSpec, PebbConsumerError, TrHibernator,
+///     Blackhole, PageLayout, PebbConsumerError, TrHibernator,
 ///     TrHibernatorRead, TrHibernatorWrite,
 /// };
 ///
@@ -237,11 +299,11 @@ pub trait TrHibernatorWrite<T: Clone> {
 /// }
 ///
 /// let (mut writer, reader) =
-///     TrHibernator::<u8>::split(Blackhole::new(), PageSpec::new(1));
-/// let _ = block_on(TrHibernatorWrite::<u8>::write_page_async(
+///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
+/// let _ = block_on(TrHibernatorWrite::write_page_async(
 ///     &mut writer, 0, &[1u8],
 /// ));
-/// let out = block_on(TrHibernatorRead::<u8>::read_page_async(
+/// let out = block_on(TrHibernatorRead::read_page_async(
 ///     &reader, 0, 0, &Demand::no_more_than(1),
 /// ));
 /// match out.pick_right() {
@@ -249,23 +311,30 @@ pub trait TrHibernatorWrite<T: Clone> {
 ///     _ => panic!("expected Lost"),
 /// }
 /// ```
-pub trait TrHibernatorRead<T: Clone> {
+///
+/// # Safety
+///
+/// 实现者必须保证：该读端已通过 [`TrHibernator::split`] 获得上游
+/// [`PageLayout`]，并且 `read_page_async` 成功返回的 [`Page`](Self::Page)
+/// 字节切片起点满足该布局的 `align`，且在请求范围内提供足够的连续字节。
+/// PEBB 会在该字节切片上直接构造 `&[T]`，违反对齐或长度约束会产生未定义行为。
+pub unsafe trait TrHibernatorRead {
     /// hibernator 读端自身的错误类型。
     type Error: fmt::Debug + fmt::Display;
 
-    /// 读取时返回的页数据；必须能按只读切片访问。
-    type Page: AsRef<[T]>;
+    /// 读取时返回的页数据；以字节切片暴露，由 PEBB 按元素布局解释。
+    type Page: AsRef<[u8]>;
 
     /// 从冷存储读取一页的 future。
     type ReadPageAsync<'f>: TrMayCancel<'f, MayCancelOutput = SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
-    /// 请求 `page` 页从 `offset` 开始的连续数据。
+    /// 请求 `page` 页从字节偏移 `offset` 开始的连续数据。
     ///
-    /// 返回 `SomeOf::Left(page)` 时，`page` 应包含从 `offset` 起直到该页末尾的
-    /// 数据（实现可以多返回，PEBB 会按页容量截断）。
+    /// `demand` 的上下界同样以**字节**为单位。返回 `SomeOf::Left(page)` 时，
+    /// `page` 应从字节 `offset` 起提供连续字节（实现可以多返回，PEBB 会按
+    /// 元素容量与 demand 截断）。返回页的字节起点必须满足 `PageLayout::align`。
     fn read_page_async<'f>(
         &'f self,
         page: PageNo,
@@ -299,10 +368,10 @@ struct BlackholeState_ {
 /// # Examples
 ///
 /// ```
-/// use pebb_mq::{Blackhole, PageSpec, TrHibernator};
+/// use pebb_mq::{Blackhole, PageLayout, TrHibernator};
 ///
 /// let (writer, reader) =
-///     TrHibernator::<u8>::split(Blackhole::new(), PageSpec::new(1));
+///     TrHibernator::split(Blackhole::new(), PageLayout::new(1, 1));
 /// let _ = (writer, reader);
 /// ```
 #[derive(Clone, Debug, Default)]
@@ -339,30 +408,28 @@ impl fmt::Display for Blackhole {
     }
 }
 
-impl<T: Clone> TrHibernator<T> for Blackhole {
+impl TrHibernator for Blackhole {
     type Error = Infallible;
-    type Page = [T; 0];
+    type Page = [u8; 0];
     type Writer = Blackhole;
     type Reader = Blackhole;
 
-    fn split(self, _spec: PageSpec) -> (Self::Writer, Self::Reader) {
+    fn split(self, _layout: PageLayout) -> (Self::Writer, Self::Reader) {
         (self.clone(), self)
     }
 }
 
-impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
+impl TrHibernatorWrite for Blackhole {
     type Error = Infallible;
 
     type WritePageAsync<'f>
         = future::Ready<Result<(), Self::Error>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
-    fn write_page_async<'f>(&'f mut self, page: PageNo, _data: &'f [T]) -> Self::WritePageAsync<'f>
+    fn write_page_async<'f>(&'f mut self, page: PageNo, _data: &'f [u8]) -> Self::WritePageAsync<'f>
     where
         Self: 'f,
-        T: 'f,
     {
         self.state_
             .end_
@@ -377,13 +444,11 @@ impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
     type FlushAsync<'f>
         = future::Ready<Result<(), Self::Error>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     fn flush_async<'f>(&'f mut self) -> Self::FlushAsync<'f>
     where
         Self: 'f,
-        T: 'f,
     {
         future::ready(Result::Ok(()))
     }
@@ -396,28 +461,26 @@ impl<T: Clone> TrHibernatorWrite<T> for Blackhole {
     type CloseAsync<'f>
         = future::Ready<Result<(), Self::Error>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     fn close_async<'f>(&'f mut self) -> Self::CloseAsync<'f>
     where
         Self: 'f,
-        T: 'f,
     {
         self.state_.closed_.store(true, Ordering::Release);
         future::ready(Result::Ok(()))
     }
 }
 
-impl<T: Clone> TrHibernatorRead<T> for Blackhole {
+// SAFETY: Blackhole 的读取永远返回错误（不返回 Page），不存在返回页对齐问题。
+unsafe impl TrHibernatorRead for Blackhole {
     type Error = Infallible;
-    type Page = [T; 0];
+    type Page = [u8; 0];
 
     type ReadPageAsync<'f>
         = future::Ready<SomeOf<Self::Page, PebbConsumerError<Self::Error>>>
     where
-        Self: 'f,
-        T: 'f;
+        Self: 'f;
 
     fn read_page_async<'f>(
         &'f self,
@@ -427,7 +490,6 @@ impl<T: Clone> TrHibernatorRead<T> for Blackhole {
     ) -> Self::ReadPageAsync<'f>
     where
         Self: 'f,
-        T: 'f,
     {
         let end = self.state_.end_.load(Ordering::Acquire);
         let out = if page < end {

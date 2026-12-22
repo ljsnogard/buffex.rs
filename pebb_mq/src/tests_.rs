@@ -30,8 +30,8 @@ use abs_buff::{
 };
 
 use super::{
-    Blackhole, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbProducerError, PebbReader,
-    PebbWriter,
+    Blackhole, PageLayout, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbProducerError,
+    PebbReader, PebbWriter,
     page_::{AttachError, PageHandle, PageHeader, READER_MASK, STATE_EVICTING, STATE_SEALED},
     park_::ParkAsync,
 };
@@ -962,6 +962,31 @@ fn page_size_consts_and_shifts_() {
     assert_eq!(size, PageSize::Z1KB);
 
     assert_eq!(PageSize::new(1000).bytes(), 1000);
+}
+
+/// 测试目标：验证 `PageLayout::for_pebb` 给出的数据字节数与对齐和 PEBB 实际
+/// 单页元素容量一致。
+/// - 手段：构造一个 4KiB 页、`u32` 元素的 PEBB，比较 `items_per_page_` 与
+///   `PageLayout::for_pebb::<u32>` 的 `bytes()`/`align()`。
+/// - 判断：`bytes() == capacity * size_of::<u32>()`，且 `align()` 等于
+///   `align_of::<u32>()`。
+///
+/// Validate that PageLayout::for_pebb reports the same data bytes and alignment
+/// as the actual PEBB page capacity.
+/// - Means: build a 4KiB-page PEBB of `u32` items and compare items_per_page_
+///   with PageLayout::for_pebb::<u32>.
+/// - Criteria: bytes() equals capacity times size_of::<u32>(), and align()
+///   equals align_of::<u32>().
+#[test]
+fn page_layout_matches_pebb_capacity_() {
+    let cfg = PebbConfig::new(PageSize::Z4KB, 4).expect("valid config");
+    let pebb = Pebb::<u32>::new(cfg, Blackhole::new()).expect("valid PEBB");
+    let layout = PageLayout::for_pebb::<u32>(PageSize::Z4KB).expect("valid layout");
+    assert_eq!(
+        layout.bytes(),
+        pebb.items_per_page_() * core::mem::size_of::<u32>()
+    );
+    assert_eq!(layout.align(), core::mem::align_of::<u32>());
 }
 
 /// 验证所有 reader 关闭后生产者可以通过 `TrProducerState` 观察到。

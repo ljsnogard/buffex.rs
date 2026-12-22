@@ -94,8 +94,7 @@ impl SetLen for FrameBuf_ {
 struct ReadPlan_ {
     frame_: NonNull<FrameHeader_>,
     page_: u64,
-    start_: usize,
-    items_: usize,
+    start_bytes_: usize,
     disk_offset_: u64,
     byte_len_: usize,
     data_offset_: usize,
@@ -128,22 +127,29 @@ fn satisfy_one_read_(inner: &mut Inner_, shared: NonNull<SharedPage_>) -> Option
     unsafe {
         let mut node = inner.read_head_;
         while !node.is_null() {
-            let offset = (*node).offset_;
-            let required = (*node).required_;
+            let offset = (*node).offset_bytes_;
+            let required = (*node).required_bytes_;
             let frame = find_cover_(inner, (*node).page_, offset, required);
             if !frame.is_null() {
-                let window_end = (*frame).start_.saturating_add((*frame).items_);
+                let window_end = (*frame).byte_offset_.saturating_add((*frame).byte_len_);
                 let available = window_end.saturating_sub(offset);
-                let len = available.min((*node).max_items_).min((*node).remaining_);
+                let len = available
+                    .min((*node).max_bytes_)
+                    .min((*node).remaining_bytes_);
                 if len >= required {
                     let now = next_clock_(inner);
                     (*frame).last_used_ = now;
                     frame_cache_move_tail_(inner, frame);
                     (*frame).pins_ = (*frame).pins_.saturating_add(1);
                     inner.external_refs_ = inner.external_refs_.saturating_add(1);
-                    let rel = offset - (*frame).start_;
-                    let view =
-                        PageView_::new_unchecked_(NonNull::new_unchecked(frame), shared, rel, len);
+                    let rel = offset - (*frame).byte_offset_;
+                    let view = PageView_::new_unchecked_(
+                        NonNull::new_unchecked(frame),
+                        shared,
+                        inner.frame_data_offset_,
+                        rel,
+                        len,
+                    );
                     (*node).result_ = Some(Result::Ok(view));
                     unlink_read_(inner, node);
                     let waker = (*node).waker_.take();
@@ -162,12 +168,7 @@ fn prepare_read_(inner: &mut Inner_) -> Option<ReadPlan_> {
     if inner.read_head_.is_null() {
         return None;
     }
-    let items_per_page = inner.upstream_items_per_page_?;
     let page_bytes = inner.upstream_page_bytes_?;
-    let item_size = inner.item_size_;
-    if item_size == 0 {
-        return None;
-    }
     let mut best_page = 0u64;
     let mut best_count = 0usize;
     let mut best_start = 0usize;
@@ -183,7 +184,7 @@ fn prepare_read_(inner: &mut Inner_) -> Option<ReadPlan_> {
             while !scan.is_null() {
                 if (*scan).page_ == page {
                     count = count.saturating_add(1);
-                    min_offset = min_offset.min((*scan).offset_);
+                    min_offset = min_offset.min((*scan).offset_bytes_);
                 }
                 scan = (*scan).next_;
             }
@@ -199,21 +200,19 @@ fn prepare_read_(inner: &mut Inner_) -> Option<ReadPlan_> {
     if !have {
         return None;
     }
-    let remaining = items_per_page.checked_sub(best_start)?;
+    let remaining = page_bytes.checked_sub(best_start)?;
     if remaining == 0 {
         return None;
     }
-    let items = inner.frame_items_.min(remaining);
-    if items == 0 {
+    let byte_len = inner.frame_bytes_.min(remaining);
+    if byte_len == 0 {
         return None;
     }
     let page_bytes_u64 = u64::try_from(page_bytes).ok()?;
-    let item_size_u64 = u64::try_from(item_size).ok()?;
     let start_u64 = u64::try_from(best_start).ok()?;
     let disk_offset = best_page
         .checked_mul(page_bytes_u64)?
-        .checked_add(start_u64.checked_mul(item_size_u64)?)?;
-    let byte_len = items.checked_mul(item_size)?;
+        .checked_add(start_u64)?;
     // SAFETY: 调用方持有共享锁。
     let frame = unsafe { acquire_frame_(inner) };
     if frame.is_null() {
@@ -222,8 +221,7 @@ fn prepare_read_(inner: &mut Inner_) -> Option<ReadPlan_> {
     Some(ReadPlan_ {
         frame_: NonNull::new(frame)?,
         page_: best_page,
-        start_: best_start,
-        items_: items,
+        start_bytes_: best_start,
         disk_offset_: disk_offset,
         byte_len_: byte_len,
         data_offset_: inner.frame_data_offset_,
@@ -266,15 +264,15 @@ fn install_read_(
     inner: &mut Inner_,
     frame: NonNull<FrameHeader_>,
     page: u64,
-    start: usize,
-    items: usize,
+    start_bytes: usize,
+    byte_len: usize,
 ) {
     // SAFETY: 调用方持有共享锁，frame 当前不在任何链表中。
     unsafe {
         let frame = frame.as_ptr();
         (*frame).page_ = page;
-        (*frame).start_ = start;
-        (*frame).items_ = items;
+        (*frame).byte_offset_ = start_bytes;
+        (*frame).byte_len_ = byte_len;
         (*frame).pins_ = 0;
         (*frame).last_used_ = next_clock_(inner);
         frame_cache_push_tail_(inner, frame);
@@ -369,8 +367,8 @@ async fn run_scheduler_(mut file: File, control: NonNull<SharedPage_>) {
                             &mut inner,
                             plan.frame_,
                             plan.page_,
-                            plan.start_,
-                            plan.items_,
+                            plan.start_bytes_,
+                            plan.byte_len_,
                         );
                     }
                     Result::Err(err) => {
@@ -387,8 +385,8 @@ async fn run_scheduler_(mut file: File, control: NonNull<SharedPage_>) {
                                     fail_read_plan_(
                                         &mut inner,
                                         plan.page_,
-                                        plan.start_,
-                                        plan.items_,
+                                        plan.start_bytes_,
+                                        plan.byte_len_,
                                         err.clone(),
                                     )
                                 }

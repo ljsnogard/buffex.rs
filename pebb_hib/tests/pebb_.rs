@@ -7,7 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use pebb_mq::{PageSize, Pebb, PebbConfig, PebbConsumerError, PebbReader, PebbWriter};
+use pebb_mq::{PageLayout, PageSize, Pebb, PebbConfig, PebbConsumerError, PebbReader, PebbWriter};
 
 use buffex::x_deps::abs_buff::{
     Demand, TrBuffFlush, TrBuffRead, TrBuffWrite,
@@ -16,9 +16,12 @@ use buffex::x_deps::abs_buff::{
 use futures_executor::block_on;
 use pebb_hib::{Hibernator, HibernatorConfig};
 
-type TestPebb_ = Pebb<u8, Hibernator<u8>, Global>;
-type TestWriter_<'a> = PebbWriter<&'a TestPebb_, u8, Hibernator<u8>, Global>;
-type TestReader_<'a> = PebbReader<&'a TestPebb_, u8, Hibernator<u8>, Global>;
+type TestPebb_ = Pebb<u8, Hibernator, Global>;
+type TestWriter_<'a> = PebbWriter<&'a TestPebb_, u8, Hibernator, Global>;
+type TestReader_<'a> = PebbReader<&'a TestPebb_, u8, Hibernator, Global>;
+type TestPebbU32_ = Pebb<u32, Hibernator, Global>;
+type TestWriterU32_<'a> = PebbWriter<&'a TestPebbU32_, u32, Hibernator, Global>;
+type TestReaderU32_<'a> = PebbReader<&'a TestPebbU32_, u32, Hibernator, Global>;
 
 static NEXT_ID_: AtomicU64 = AtomicU64::new(0);
 
@@ -89,6 +92,48 @@ async fn read_exact_(reader: &mut TestReader_<'_>, len: usize) -> Vec<u8> {
     out
 }
 
+async fn write_all_u32_(writer: &mut TestWriterU32_<'_>, data: &[u32]) {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let demand = Demand::no_more_than(data.len() - offset);
+        let some = writer.write_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("PEBB writer should produce a writable segment");
+        let moved = segm.move_items_from(&data[offset..]);
+        assert!(moved > 0, "writable segment must make progress");
+        offset += moved;
+        drop(segm);
+    }
+}
+
+async fn read_exact_u32_(reader: &mut TestReaderU32_<'_>, len: usize) -> Vec<u32> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let demand = Demand::no_more_than(len - out.len());
+        let some = reader.read_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("PEBB reader should produce a readable segment");
+        let take = segm.least_count();
+        let mut staging = Vec::with_capacity(take);
+        staging.resize_with(take, MaybeUninit::<u32>::uninit);
+        let moved = segm.move_items_to(&mut staging[..]);
+        assert_eq!(moved, take, "segment should consume all reported items");
+        drop(segm);
+        let part: Vec<u32> = staging
+            .into_iter()
+            .map(|item| {
+                // SAFETY: `move_items_to` 已把前 `take` 个槽位初始化为 u32。
+                unsafe { item.assume_init() }
+            })
+            .collect();
+        assert!(!part.is_empty(), "readable segment must make progress");
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
 /// 测试目标：验证 PEBB 淘汰出的冷页确实经 hibernator 文件往返，并保持数据一致。
 /// - 手段：创建自带 I/O 线程的 hibernator 与 PEBB（3 页、水位 1），split 出
 ///   写端与读端；读者初始未登记任何页。先写 3000 字节使前两页被淘汰到 hibernator，
@@ -107,16 +152,17 @@ async fn read_exact_(reader: &mut TestReader_<'_>, len: usize) -> Vec<u8> {
 #[compio::test]
 async fn pebb_unregistered_reader_reads_cold_pages_() {
     let temp = TempFile_::new_("cold");
-    let hib = Hibernator::<u8>::create(
+    let hib = Hibernator::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+        PageLayout::for_pebb::<u8>(PageSize::Z1KB).expect("valid PEBB layout"),
     )
     .expect("hibernator creation");
     let config = PebbConfig::new(PageSize::Z1KB, 3)
         .expect("valid page count")
         .with_high_water(1)
         .expect("valid high water mark");
-    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let mut pebb = Pebb::<u8, Hibernator>::new(config, hib).expect("PEBB creation");
     let (mut writer, mut reader) = pebb.split().expect("PEBB split");
 
     let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
@@ -159,16 +205,17 @@ async fn pebb_unregistered_reader_reads_cold_pages_() {
 #[compio::test]
 async fn pebb_registered_reader_finishes_evicted_page_() {
     let temp = TempFile_::new_("registered");
-    let hib = Hibernator::<u8>::create(
+    let hib = Hibernator::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+        PageLayout::for_pebb::<u8>(PageSize::Z1KB).expect("valid PEBB layout"),
     )
     .expect("hibernator creation");
     let config = PebbConfig::new(PageSize::Z1KB, 3)
         .expect("valid page count")
         .with_high_water(1)
         .expect("valid high water mark");
-    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let mut pebb = Pebb::<u8, Hibernator>::new(config, hib).expect("PEBB creation");
     let (mut writer, mut reader) = pebb.split().expect("PEBB split");
 
     let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
@@ -215,16 +262,17 @@ async fn pebb_registered_reader_finishes_evicted_page_() {
 #[compio::test]
 async fn bypassed_stream_roundtrips_through_pebb_hib_() {
     let temp = TempFile_::new_("bypass");
-    let hib = Hibernator::<u8>::create(
+    let hib = Hibernator::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+        PageLayout::for_pebb::<u8>(PageSize::Z1KB).expect("valid PEBB layout"),
     )
     .expect("hibernator creation");
     let config = PebbConfig::new(PageSize::Z1KB, 6)
         .expect("valid page count")
         .with_high_water(2)
         .expect("valid high water mark");
-    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let mut pebb = Pebb::<u8, Hibernator>::new(config, hib).expect("PEBB creation");
     let (mut writer, mut slow) = pebb.split().expect("PEBB split");
     let mut fast = slow.try_clone().expect("clone reader");
 
@@ -253,6 +301,41 @@ async fn bypassed_stream_roundtrips_through_pebb_hib_() {
     ));
 }
 
+/// 测试目标：验证非 `u8` 元素在 `Pebb<u32>` 冷页往返中保持值与对齐布局。
+/// - 手段：以 `PageLayout::for_pebb::<u32>(PageSize::Z1KB)` 构造 hibernator 与
+///   4 页水位 1 的 `Pebb<u32>`，写入 2000 个 `u32` 并关闭写端，再完整读回。
+/// - 判断：读回的 `u32` 序列与输入完全一致，说明冷页字节按 `u32` 布局正确重解释。
+///
+/// Validate non-`u8` element values through the `Pebb<u32>` cold-page path.
+/// - Means: create a hibernator with PageLayout::for_pebb::<u32>(PageSize::Z1KB)
+///   and a four-page `Pebb<u32>` with high water 1, write 2000 `u32` values,
+///   close the writer, and read them all back.
+/// - Criteria: the read-back `u32` sequence equals the input exactly.
+#[compio::test]
+async fn typed_u32_pebb_cold_path_roundtrips_() {
+    let temp = TempFile_::new_("typed-u32");
+    let layout = PageLayout::for_pebb::<u32>(PageSize::Z1KB).expect("valid PEBB layout");
+    let hib = Hibernator::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+        layout,
+    )
+    .expect("hibernator creation");
+    let config = PebbConfig::new(PageSize::Z1KB, 4)
+        .expect("valid page count")
+        .with_high_water(1)
+        .expect("valid high water mark");
+    let mut pebb = Pebb::<u32, Hibernator>::new(config, hib).expect("PEBB creation");
+    let (mut writer, mut reader) = pebb.split().expect("PEBB split");
+    let data: Vec<u32> = (0..2000u32)
+        .map(|value| value.wrapping_mul(2_654_435_761).rotate_left(7))
+        .collect();
+    write_all_u32_(&mut writer, &data).await;
+    writer.close_async().await.expect("PEBB close");
+    let got = read_exact_u32_(&mut reader, data.len()).await;
+    assert_eq!(got, data);
+}
+
 /// 测试目标：验证带 hibernator 的 PEBB 写端和读端可以在不同线程并发工作。
 /// - 手段：创建 PEBB 和 hibernator，`split` 后把写端与读端分别移入两个作用域
 ///   线程；写线程用 `futures_executor::block_on` 写 3000 字节并关闭，读线程同时在
@@ -272,16 +355,17 @@ async fn bypassed_stream_roundtrips_through_pebb_hib_() {
 #[test]
 fn pebb_writer_and_reader_work_on_different_threads_() {
     let temp = TempFile_::new_("threads");
-    let hib = Hibernator::<u8>::create(
+    let hib = Hibernator::create(
         temp.path_(),
         HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+        PageLayout::for_pebb::<u8>(PageSize::Z1KB).expect("valid PEBB layout"),
     )
     .expect("hibernator creation");
     let config = PebbConfig::new(PageSize::Z1KB, 3)
         .expect("valid page count")
         .with_high_water(1)
         .expect("valid high water mark");
-    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let mut pebb = Pebb::<u8, Hibernator>::new(config, hib).expect("PEBB creation");
     let (mut writer, mut reader) = pebb.split().expect("PEBB split");
     let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
     let write_data = data.clone();

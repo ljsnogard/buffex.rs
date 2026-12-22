@@ -16,7 +16,7 @@ use super::page_::PageNo;
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::PebbConsumerError;
+/// use pebb_mq::PebbConsumerError;
 /// let err: PebbConsumerError =
 ///     PebbConsumerError::Lost { next_page: 3 };
 /// assert!(matches!(
@@ -94,7 +94,7 @@ impl<E: fmt::Debug + fmt::Display> TrTaggedError<ReadErrTag> for PebbConsumerErr
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::PebbProducerError;
+/// use pebb_mq::PebbProducerError;
 /// let err: PebbProducerError = PebbProducerError::Stuffed;
 /// assert!(matches!(err, PebbProducerError::Stuffed));
 /// ```

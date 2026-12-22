@@ -51,7 +51,7 @@ where
 /// ```
 /// use abs_buff::{Demand, TrBuffTryRead, TrBuffTryWrite};
 /// use abs_buff::buffer::{TrSegmMut, TrSegmView};
-/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+/// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
 /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
@@ -209,7 +209,7 @@ where
 /// ```
 /// use abs_buff::{Demand, TrBuffTryWrite};
 /// use abs_buff::buffer::TrSegmMut;
-/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+/// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
 /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();

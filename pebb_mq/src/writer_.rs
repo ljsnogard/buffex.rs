@@ -35,7 +35,7 @@ type WriterMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 /// ```
 /// use abs_buff::{Demand, TrBuffTryWrite};
 /// use abs_buff::buffer::TrSegmMut;
-/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+/// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
 ///
 /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();

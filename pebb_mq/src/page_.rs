@@ -27,7 +27,7 @@ use core::{
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::PageNo;
+/// use pebb_mq::PageNo;
 /// let page: PageNo = 7;
 /// assert_eq!(page, 7);
 /// ```

@@ -1,3 +1,7 @@
+#![feature(impl_trait_in_assoc_type)]
+#![feature(unboxed_closures)]
+#![no_std]
+
 //! Paged Evicting Broadcast Buffer（PEBB）初版。
 //!
 //! - 单生产者、多消费者：读者通过 `try_clone` 从已有 reader 派生；
@@ -7,6 +11,11 @@
 //! - 只向 `A: Allocator` 申请整页内存，不要求 `A: Clone` / `A: Default`；
 //! - hibernator 写端/读端分离，并通过 `PageSpec` 显式传递上游页规格；
 //! - 首版只提供黑洞 hibernator 实现。
+
+#[cfg(test)]
+extern crate std;
+
+extern crate alloc;
 
 mod config_;
 mod error_;
@@ -33,3 +42,6 @@ pub use writer_::{PebbCloseAsync, PebbFlushAsync, PebbWriteAsync};
 
 #[cfg(test)]
 mod tests_;
+
+#[cfg(test)]
+mod test_support_;

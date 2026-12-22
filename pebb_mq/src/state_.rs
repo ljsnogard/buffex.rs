@@ -411,7 +411,7 @@ where
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+/// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
 /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
 /// let _ = pebb;
@@ -466,7 +466,7 @@ where
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+    /// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
     /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();
@@ -494,7 +494,7 @@ where
     /// ```
     /// extern crate alloc;
     /// use alloc::alloc::Global;
-    /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+    /// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
     /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let pebb = Pebb::<u8, Blackhole, Global>::new_in(
@@ -550,7 +550,7 @@ where
     /// ```
     /// extern crate alloc;
     /// use alloc::sync::Arc;
-    /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+    /// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
     /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
     /// let pebb = Arc::new(Pebb::<u8>::new(cfg, Blackhole::new()).unwrap());
@@ -579,7 +579,7 @@ where
     /// ```
     /// use abs_buff::{Demand, TrBuffTryWrite, TrBuffWrite};
     /// use abs_buff::buffer::TrSegmMut;
-    /// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig};
+    /// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig};
     ///
     /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// let mut pebb = Pebb::<u8>::new(cfg, Blackhole::new()).unwrap();

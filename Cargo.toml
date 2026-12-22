@@ -5,6 +5,7 @@ members = [
     "abs_buff_stdio_adapt",
     "abs_buff_tokio_adapt",
     "buffex",
+    "pebb_mq",
     "buffex_compio_adapt",
     "buffex_smol_adapt",
     "buffex_tokio_adapt",

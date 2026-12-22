@@ -11,7 +11,7 @@ use abs_buff::{
     buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
 
-use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig, PebbReader, PebbWriter};
+use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig, PebbReader, PebbWriter};
 
 type TestPebb = Pebb<u8, Blackhole, Global>;
 type TestWriter<'a> = PebbWriter<&'a TestPebb, u8, Blackhole, Global>;

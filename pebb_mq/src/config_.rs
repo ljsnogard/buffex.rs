@@ -16,7 +16,7 @@ use core::{
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::PageSize;
+/// use pebb_mq::PageSize;
 ///
 /// assert_eq!(PageSize::Z1KB.bytes(), 1024);
 /// assert_eq!(PageSize::Z1MB.bytes(), 1 << 20);
@@ -63,7 +63,7 @@ impl PageSize {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::PageSize;
+    /// use pebb_mq::PageSize;
     ///
     /// let size = PageSize::new(4096);
     /// assert_eq!(size.bytes(), 4096);
@@ -78,7 +78,7 @@ impl PageSize {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::PageSize;
+    /// use pebb_mq::PageSize;
     /// assert_eq!(PageSize::Z1KB.bytes(), 1024);
     /// ```
     pub const fn bytes(self) -> usize {
@@ -90,7 +90,7 @@ impl PageSize {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::PageSize;
+    /// use pebb_mq::PageSize;
     /// assert_eq!(PageSize::Z1KB.shl(2), PageSize::Z4KB);
     /// ```
     pub const fn shl(self, bits: u32) -> Self {
@@ -102,7 +102,7 @@ impl PageSize {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::PageSize;
+    /// use pebb_mq::PageSize;
     /// assert_eq!(PageSize::Z4KB.shr(2), PageSize::Z1KB);
     /// ```
     pub const fn shr(self, bits: u32) -> Self {
@@ -160,7 +160,7 @@ pub(crate) fn validate_page_size_(page_size: PageSize) -> Result<(), PebbConfigE
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::{PageSize, PebbConfig};
+/// use pebb_mq::{PageSize, PebbConfig};
 /// let cfg = PebbConfig::new(PageSize::Z1KB, 4).unwrap();
 /// let _ = cfg;
 /// ```
@@ -179,7 +179,7 @@ impl PebbConfig {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::{PageSize, PebbConfig};
+    /// use pebb_mq::{PageSize, PebbConfig};
     ///
     /// let cfg = PebbConfig::new(PageSize::Z1KB, 8).unwrap();
     /// assert!(cfg.with_high_water(4).is_ok());
@@ -200,7 +200,7 @@ impl PebbConfig {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::{PageSize, PebbConfig};
+    /// use pebb_mq::{PageSize, PebbConfig};
     ///
     /// let cfg = PebbConfig::new(PageSize::Z1KB, 8)
     ///     .unwrap()
@@ -240,7 +240,7 @@ impl PebbConfig {
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::{Blackhole, PageSize, Pebb, PebbConfig, PebbConfigError};
+/// use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig, PebbConfigError};
 /// let cfg = PebbConfig::new(PageSize::new(1000), 2).expect("max_pages 合法");
 /// assert!(matches!(
 ///     Pebb::<u8>::new(cfg, Blackhole::new()),

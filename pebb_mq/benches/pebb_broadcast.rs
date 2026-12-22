@@ -30,10 +30,8 @@ use abs_buff::{
     Demand, TrBuffTryRead, TrBuffTryWrite,
     buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
-use buffex::{
-    pebb::{Blackhole, PageSize, Pebb, PebbConfig, PebbReader, PebbWriter},
-    ring::{Ring, RingReader, RingWriter},
-};
+use buffex::ring::{Ring, RingReader, RingWriter};
+use pebb_mq::{Blackhole, PageSize, Pebb, PebbConfig, PebbReader, PebbWriter};
 
 const STREAM_BYTES: usize = 2 * 1024 * 1024;
 const CHUNK_BYTES: usize = 16 * 1024;

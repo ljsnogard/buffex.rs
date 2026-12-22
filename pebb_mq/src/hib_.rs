@@ -43,7 +43,7 @@ use super::{error_::PebbConsumerError, page_::PageNo};
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::PageSpec;
+/// use pebb_mq::PageSpec;
 ///
 /// let spec = PageSpec::new(64);
 /// assert_eq!(spec.items_per_page(), 64);
@@ -61,7 +61,7 @@ impl PageSpec {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::PageSpec;
+    /// use pebb_mq::PageSpec;
     ///
     /// assert_eq!(PageSpec::new(1).items_per_page(), 1);
     /// ```
@@ -76,7 +76,7 @@ impl PageSpec {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::PageSpec;
+    /// use pebb_mq::PageSpec;
     ///
     /// assert_eq!(PageSpec::new(8).items_per_page(), 8);
     /// ```
@@ -100,7 +100,7 @@ impl fmt::Display for PageSpec {
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::{Blackhole, PageSpec, TrHibernator};
+/// use pebb_mq::{Blackhole, PageSpec, TrHibernator};
 ///
 /// let (writer, reader) =
 ///     TrHibernator::<u8>::split(Blackhole::new(), PageSpec::new(1));
@@ -139,7 +139,7 @@ pub trait TrHibernator<T: Clone>: Sized {
 /// use core::pin::pin;
 /// use core::task::{Context, Poll, Waker};
 ///
-/// use buffex::pebb::{Blackhole, PageSpec, TrHibernator, TrHibernatorWrite};
+/// use pebb_mq::{Blackhole, PageSpec, TrHibernator, TrHibernatorWrite};
 ///
 /// fn block_on<F: IntoFuture>(fut: F) -> F::Output {
 ///     let mut cx = Context::from_waker(Waker::noop());
@@ -220,7 +220,7 @@ pub trait TrHibernatorWrite<T: Clone> {
 /// use core::task::{Context, Poll, Waker};
 ///
 /// use abs_buff::Demand;
-/// use buffex::pebb::{
+/// use pebb_mq::{
 ///     Blackhole, PageSpec, PebbConsumerError, TrHibernator,
 ///     TrHibernatorRead, TrHibernatorWrite,
 /// };
@@ -291,7 +291,7 @@ struct BlackholeState_ {
 ///
 /// 它记录已经接收到的页号，使冷页读取请求能明确报告“数据丢到哪一页”：
 /// 请求页号小于已接收末尾时返回
-/// [`PebbConsumerError::Lost`](crate::pebb::PebbConsumerError::Lost)，否则在
+/// [`PebbConsumerError::Lost`](crate::PebbConsumerError::Lost)，否则在
 /// close 后返回 `Closing`，未 close 时返回 `Drained`（正常流程不应出现）。
 /// 由于写端和读端是分离的句柄，本实现内部用共享引用计数状态保存页尾和关闭
 /// 标志；`Blackhole::new` 本身使用 `alloc::sync::Arc`。
@@ -299,7 +299,7 @@ struct BlackholeState_ {
 /// # Examples
 ///
 /// ```
-/// use buffex::pebb::{Blackhole, PageSpec, TrHibernator};
+/// use pebb_mq::{Blackhole, PageSpec, TrHibernator};
 ///
 /// let (writer, reader) =
 ///     TrHibernator::<u8>::split(Blackhole::new(), PageSpec::new(1));
@@ -316,7 +316,7 @@ impl Blackhole {
     /// # Examples
     ///
     /// ```
-    /// use buffex::pebb::Blackhole;
+    /// use pebb_mq::Blackhole;
     ///
     /// let bh = Blackhole::new();
     /// let _ = bh;

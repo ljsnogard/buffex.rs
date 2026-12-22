@@ -1,0 +1,511 @@
+//! Hibernator 内部单元测试。
+
+use std::{
+    alloc::{AllocError, Allocator, Global, Layout},
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+use pebb_mq::{
+    PageSize, PageSpec, Pebb, PebbConsumerError, TrHibernator, TrHibernatorRead,
+    TrHibernatorWrite,
+};
+
+use buffex::x_deps::{
+    abs_buff::Demand,
+    abs_cancel::{CancelledToken, TrMayCancel},
+    anylr::SomeOf,
+};
+use futures_executor::block_on;
+
+use crate::{
+    Hibernator, HibernatorConfig, HibernatorError, HibernatorPage, HibernatorReader,
+    HibernatorWriter,
+};
+
+static NEXT_ID_: AtomicUsize = AtomicUsize::new(0);
+
+struct TempFile_ {
+    path_: PathBuf,
+}
+
+impl TempFile_ {
+    fn new_(tag: &str) -> Self {
+        let id = NEXT_ID_.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "buffex_hibernator_{tag}_{}_{id}.bin",
+            std::process::id()
+        ));
+        TempFile_ { path_: path }
+    }
+
+    fn path_(&self) -> &Path {
+        &self.path_
+    }
+}
+
+impl Drop for TempFile_ {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path_);
+    }
+}
+
+async fn write_page_<T>(
+    writer: &mut HibernatorWriter<T>,
+    page: u64,
+    data: &[T],
+) -> Result<(), HibernatorError>
+where
+    T: Clone,
+{
+    TrHibernatorWrite::write_page_async(writer, page, data).await
+}
+
+async fn read_page_<T>(
+    reader: &HibernatorReader<T>,
+    page: u64,
+    offset: usize,
+    demand: &Demand<usize>,
+) -> SomeOf<HibernatorPage<T>, PebbConsumerError<HibernatorError>>
+where
+    T: Clone,
+{
+    TrHibernatorRead::read_page_async(reader, page, offset, demand).await
+}
+
+fn assert_send_<T: Send>(_: &T) {}
+
+fn create_hib_(temp: &TempFile_, memory_pages: usize) -> Hibernator<u8> {
+    Hibernator::<u8>::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z1KB, memory_pages).expect("valid config"),
+    )
+    .expect("hibernator creation")
+}
+
+/// 测试目标：验证句柄与 `Pebb` 类型具备跨线程所需的 `Send`/`Sync` 能力。
+/// - 手段：在编译期对 `Hibernator`、读写句柄、`Page` 和 `Pebb<u8, Hibernator<u8>>`
+///   做 `Send + Sync` 约束断言。
+/// - 判断：断言能够编译通过，说明 hibernator 不把整个 PEBB 限制在单一线程。
+///
+/// Validate that the hibernator handles, pages, and a PEBB parametrized by the
+/// hibernator satisfy `Send + Sync`.
+/// - Means: compile-time assertions for `Hibernator`, writer/reader handles,
+///   `Page`, and `Pebb<u8, Hibernator<u8>>`.
+/// - Criteria: the assertions compile, showing the PEBB is not constrained to a
+///   single thread.
+#[test]
+fn handles_and_pebb_are_send_sync_() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Hibernator<u8>>();
+    assert_send_sync::<HibernatorWriter<u8>>();
+    assert_send_sync::<HibernatorReader<u8>>();
+    assert_send_sync::<HibernatorPage<u8>>();
+    assert_send_sync::<Pebb<u8, Hibernator<u8>>>();
+}
+
+/// 测试目标：验证 `Demand.min`/`max`、页内偏移与页尾短交付在冷页路径上的行为。
+/// - 手段：把 2048 个 `u8` 写成第 0 页，hibernator 页为 1KiB；依次请求大上限、
+///   精确小上限、超过单个内存页容量的下限，以及页尾只剩 2 个元素时的
+///   `exactly(4)`。
+/// - 判断：大上限交付 100 个；`exactly(3)` 交付 3 个；`at_least(1024)` 被拒绝；
+///   页尾请求交付剩余 2 个；所有返回字节与原文一致。
+///
+/// Validate `Demand.min`/`max`, in-page offsets, and short page-tail delivery on
+/// the cold-page path.
+/// - Means: write 2048 `u8` items as page 0 with 1KiB hibernator pages, then
+///   request a large upper bound, an exact small bound, a lower bound larger than
+///   one hibernator memory page can hold, and `exactly(4)` with 2 items left at
+///   the tail.
+/// - Criteria: the large upper bound returns 100 items; `exactly(3)` returns 3;
+///   `at_least(1024)` is rejected; the page-tail request returns the remaining 2;
+///   all returned bytes match the input.
+#[compio::test]
+async fn demand_offsets_and_page_tail_() {
+    let temp = TempFile_::new_("demand");
+    let hib = create_hib_(&temp, 3);
+    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+    write_page_(&mut writer, 0, &data)
+        .await
+        .expect("write page");
+
+    let demand = Demand::no_more_than(100);
+    let page = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_left()
+        .expect("large max should be served");
+    assert_eq!(page.as_ref(), &data[..100]);
+    drop(page);
+
+    let demand = Demand::exactly(3);
+    let page = read_page_(&reader, 0, 8, &demand)
+        .await
+        .pick_left()
+        .expect("offset read should be served");
+    assert_eq!(page.as_ref(), &data[8..11]);
+    drop(page);
+
+    let demand = Demand::no_more_than(3);
+    let page = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_left()
+        .expect("small demand should be served");
+    assert_eq!(page.as_ref(), &data[..3]);
+    drop(page);
+
+    let demand = Demand::at_least(1024);
+    let err = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_right()
+        .expect("min larger than one hibernator page must be rejected");
+    match err {
+        PebbConsumerError::Hibernator(HibernatorError::DemandTooLarge { required, capacity }) => {
+            assert_eq!(required, 1024);
+            assert!(capacity < 1024);
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let demand = Demand::exactly(4);
+    let page = read_page_(&reader, 0, 2046, &demand)
+        .await
+        .pick_left()
+        .expect("page-tail short read should be served");
+    assert_eq!(page.as_ref(), &data[2046..2048]);
+    drop(page);
+
+    let (reads, _, _) = reader.shared_().stats_();
+    assert!(reads >= 2);
+}
+
+/// 测试目标：验证借出的 `Page` 占用 hibernator 的固定内存页，归还后才能继续读取。
+/// - 手段：配置 4 个内存页（控制页 1、写暂存页 1、读缓存 2），写入 3 个不同上游
+///   页；前两页各保持一个 `Page` 不释放，再用超时请求第 3 页。
+/// - 判断：第 3 页请求在前两个 `Page` 持有期间超时（Pending）；释放一个 `Page`
+///   后，第 3 页请求完成且内容正确。
+///
+/// Validate that borrowed `Page` values occupy the fixed hibernator memory pages
+/// and must be released before another page can be loaded.
+/// - Means: configure 4 memory pages (1 control, 1 writer staging, 2 read cache),
+///   write 3 distinct upstream pages, keep one returned `Page` for each of the
+///   first two pages, then request the third page with a timeout.
+/// - Criteria: the third request remains pending while both pages are held; after
+///   dropping one page, the third request completes with the expected content.
+#[compio::test]
+async fn borrowed_pages_occupy_memory_pages_() {
+    let temp = TempFile_::new_("pin");
+    let hib = create_hib_(&temp, 4);
+    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let page_data =
+        |tag: u8| -> Vec<u8> { (0..2048u32).map(|i| ((i % 251) as u8) ^ tag).collect() };
+    let d0 = page_data(1);
+    let d1 = page_data(2);
+    let d2 = page_data(3);
+    write_page_(&mut writer, 0, &d0)
+        .await
+        .expect("write page 0");
+    write_page_(&mut writer, 1, &d1)
+        .await
+        .expect("write page 1");
+    write_page_(&mut writer, 2, &d2)
+        .await
+        .expect("write page 2");
+
+    let demand = Demand::no_more_than(8);
+    let p0 = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_left()
+        .expect("read page 0");
+    let p1 = read_page_(&reader, 1, 0, &demand)
+        .await
+        .pick_left()
+        .expect("read page 1");
+
+    let demand3 = Demand::no_more_than(8);
+    let third = read_page_(&reader, 2, 0, &demand3);
+    let timed_out = compio::time::timeout(Duration::from_millis(100), third)
+        .await
+        .is_err();
+    assert!(timed_out, "third page must wait for a free memory page");
+
+    drop(p0);
+    let p2 = read_page_(&reader, 2, 0, &demand3)
+        .await
+        .pick_left()
+        .expect("read page 2 after releasing one page");
+    assert_eq!(p2.as_ref(), &d2[..8]);
+    drop(p1);
+    drop(p2);
+}
+
+/// 测试目标：验证写端与读端可以在不同线程上使用，且并发读者共享同一缓存窗口。
+/// - 手段：把写端移动到独立作用域线程写入第 0 页并让其结束；再启动 4 个作用域
+///   线程，在每个线程上用 `futures_executor::block_on` 请求同一页、同一窗口。
+/// - 判断：写端线程正常结束且数据可读；4 个读者都读到相同前缀；调度线程的
+///   磁盘读次数为 1、缓存交付次数为 4。
+///
+/// Validate that writer and readers can be used from different threads and that
+/// concurrent readers share one cached window.
+/// - Means: move the writer into a scoped thread to write page 0, let it finish,
+///   then start 4 scoped threads that each drive one read of the same page/window
+///   with `futures_executor::block_on`.
+/// - Criteria: the writer thread succeeds and the data is readable; all 4 readers
+///   see the same prefix; the scheduler records one disk read and 4 cache
+///   deliveries.
+#[compio::test]
+async fn writer_and_readers_run_on_multiple_threads_() {
+    let temp = TempFile_::new_("threads");
+    let hib = create_hib_(&temp, 4);
+    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+    let write_data = data.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            block_on(write_page_(&mut writer, 0, &write_data))
+                .expect("writer should run on a different thread");
+        });
+    });
+
+    let reader_ref = &reader;
+    let mut got = Vec::new();
+    std::thread::scope(|scope| {
+        let mut joins = Vec::new();
+        for _ in 0..4 {
+            joins.push(scope.spawn(move || {
+                let demand = Demand::no_more_than(64);
+                block_on(read_page_(reader_ref, 0, 0, &demand))
+                    .pick_left()
+                    .expect("reader should be served")
+                    .as_ref()
+                    .to_vec()
+            }));
+        }
+        for join in joins {
+            got.push(join.join().expect("reader thread should not panic"));
+        }
+    });
+    for part in got {
+        assert_eq!(part, data[..64]);
+    }
+    let (reads, _, hits) = reader.shared_().stats_();
+    assert_eq!(reads, 1);
+    assert_eq!(hits, 4);
+}
+
+/// 测试目标：验证非 `u8` 元素的对齐、元素页码与页内偏移换算。
+/// - 手段：以 `u32` 为元素写入 256 个元素的一页，hibernator 页为 1KiB；分别从
+///   偏移 0、4、8 读取并检查元素值。
+/// - 判断：每次返回的 `u32` 数量与内容完全符合预期，且返回切片按 `u32` 对齐可访问。
+///
+/// Validate alignment and item-index arithmetic for a non-`u8` element type.
+/// - Means: write a page of 256 `u32` items with 1KiB hibernator pages, then read
+///   at offsets 0, 4, and 8 and inspect the values.
+/// - Criteria: each returned `u32` count and value matches expectation, and the
+///   returned slice is accessible with `u32` alignment.
+#[compio::test]
+async fn typed_items_keep_alignment_() {
+    let temp = TempFile_::new_("typed");
+    let hib = Hibernator::<u32>::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z1KB, 3).expect("valid config"),
+    )
+    .expect("hibernator creation");
+    let (mut writer, reader) = hib.split(PageSpec::new(256));
+    let data: Vec<u32> = (0..256u32).map(|i| 1000 + i).collect();
+    write_page_(&mut writer, 0, &data)
+        .await
+        .expect("write page");
+
+    let demand = Demand::no_more_than(16);
+    let page = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_left()
+        .expect("read head");
+    assert_eq!(page.as_ref(), &data[..16]);
+    drop(page);
+
+    let page = read_page_(&reader, 0, 4, &demand)
+        .await
+        .pick_left()
+        .expect("read middle");
+    assert_eq!(page.as_ref(), &data[4..20]);
+    drop(page);
+
+    let page = read_page_(&reader, 0, 8, &demand)
+        .await
+        .pick_left()
+        .expect("read later offset");
+    assert_eq!(page.as_ref(), &data[8..24]);
+    drop(page);
+}
+
+/// 测试目标：验证关闭写端后已提交页仍可读，未提交页返回 `Closing`，写端拒绝写入。
+/// - 手段：写入第 0 页并关闭写端；分别读取第 0、1 页，再尝试写入第 1 页。
+/// - 判断：第 0 页内容仍正确；第 1 页读取返回 `Closing`；关闭后写入返回
+///   `HibernatorError::Closed`。
+///
+/// Validate that closing the writer keeps committed pages readable, reports
+/// `Closing` for uncommitted pages, and rejects further writes.
+/// - Means: write page 0, close the writer, read pages 0 and 1, then try to write
+///   page 1.
+/// - Criteria: page 0 still matches; reading page 1 returns `Closing`; writing
+///   after close returns `HibernatorError::Closed`.
+#[compio::test]
+async fn close_keeps_committed_pages_and_rejects_writes_() {
+    let temp = TempFile_::new_("close");
+    let hib = create_hib_(&temp, 3);
+    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+    write_page_(&mut writer, 0, &data)
+        .await
+        .expect("write page");
+
+    let demand = Demand::no_more_than(8);
+    let err = read_page_(&reader, 1, 0, &demand)
+        .await
+        .pick_right()
+        .expect("uncommitted page should not be readable");
+    assert_eq!(err, PebbConsumerError::Drained);
+
+    TrHibernatorWrite::close_async(&mut writer)
+        .await
+        .expect("close should succeed");
+    let page = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_left()
+        .expect("committed page remains readable after close");
+    assert_eq!(page.as_ref(), &data[..8]);
+    drop(page);
+    let err = read_page_(&reader, 1, 0, &demand)
+        .await
+        .pick_right()
+        .expect("future page should report closing");
+    assert_eq!(err, PebbConsumerError::Closing);
+    let err = write_page_(&mut writer, 1, &data)
+        .await
+        .expect_err("write after close must fail");
+    assert_eq!(err, HibernatorError::Closed);
+}
+
+/// 测试目标：验证写端页号/长度校验与立即取消路径。
+/// - 手段：先以已取消的令牌发起第 0 页写入，再正常写入第 0 页；随后尝试写入
+///   长度为 2047 的第 1 页与跳过顺序直接写入第 2 页；最后以已取消令牌读取第 0 页。
+/// - 判断：取消的写入返回 `Cancelled` 且不提交页；短页返回 `InvalidPageLength`；
+///   跳页返回 `UnexpectedPage`；取消的读取返回 `PebbConsumerError::Cancelled`；
+///   正常写入后的页可读取。
+///
+/// Validate writer page/length checks and immediately cancelled operations.
+/// - Means: attempt page 0 with a cancelled token, then write page 0 normally;
+///   attempt page 1 with 2047 items and page 2 out of order; finally read page 0
+///   through a cancelled token.
+/// - Criteria: the cancelled write returns `Cancelled` and commits nothing; the
+///   short page returns `InvalidPageLength`; the skipped page returns
+///   `UnexpectedPage`; the cancelled read returns `PebbConsumerError::Cancelled`;
+///   the normally written page remains readable.
+#[compio::test]
+async fn validation_and_immediate_cancellation_() {
+    let temp = TempFile_::new_("validate");
+    let hib = create_hib_(&temp, 3);
+    let (mut writer, reader) = hib.split(PageSpec::new(2048));
+    let data: Vec<u8> = (0..2048u32).map(|i| (i % 251) as u8).collect();
+
+    let write_future =
+        TrHibernatorWrite::write_page_async(&mut writer, 0, &data).may_cancel_with(CancelledToken);
+    assert_send_(&write_future);
+    let err = write_future.await.expect_err("cancelled write must fail");
+    assert_eq!(err, HibernatorError::Cancelled);
+
+    write_page_(&mut writer, 0, &data)
+        .await
+        .expect("write page 0");
+    let short = vec![0u8; 2047];
+    let err = write_page_(&mut writer, 1, &short)
+        .await
+        .expect_err("short page must fail");
+    assert_eq!(
+        err,
+        HibernatorError::InvalidPageLength {
+            expected: 2048,
+            got: 2047,
+        }
+    );
+    let err = write_page_(&mut writer, 2, &data)
+        .await
+        .expect_err("skipped page must fail");
+    assert_eq!(
+        err,
+        HibernatorError::UnexpectedPage {
+            expected: 1,
+            got: 2,
+        }
+    );
+
+    let demand = Demand::no_more_than(8);
+    let read_future =
+        TrHibernatorRead::read_page_async(&reader, 0, 0, &demand).may_cancel_with(CancelledToken);
+    assert_send_(&read_future);
+    let out = read_future.await;
+    let err = out.pick_right().expect("cancelled read must fail");
+    assert_eq!(err, PebbConsumerError::Cancelled);
+    let page = read_page_(&reader, 0, 0, &demand)
+        .await
+        .pick_left()
+        .expect("page remains readable");
+    assert_eq!(page.as_ref(), &data[..8]);
+}
+
+static PROBE_ALLOCS_: AtomicUsize = AtomicUsize::new(0);
+static PROBE_BAD_: AtomicUsize = AtomicUsize::new(0);
+static PROBE_PAGE_: AtomicUsize = AtomicUsize::new(0);
+
+struct ProbeAlloc_;
+
+unsafe impl Allocator for ProbeAlloc_ {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        PROBE_ALLOCS_.fetch_add(1, Ordering::SeqCst);
+        if layout.size() != PROBE_PAGE_.load(Ordering::SeqCst) {
+            PROBE_BAD_.fetch_add(1, Ordering::SeqCst);
+        }
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if layout.size() != PROBE_PAGE_.load(Ordering::SeqCst) {
+            PROBE_BAD_.fetch_add(1, Ordering::SeqCst);
+        }
+        // SAFETY: 调用方保证该分配来自本分配器对 Global 的转发，且只归还一次。
+        unsafe {
+            Global.deallocate(ptr, layout);
+        }
+    }
+}
+
+/// 测试目标：验证 hibernator 自身只通过传入的 `Allocator` 申请标准整页。
+/// - 手段：用会记录每次分配大小的 `ProbeAlloc_` 创建 4KiB 页、5 页内存的
+///   hibernator；创建过程中统计分配次数与非页大小分配次数。
+/// - 判断：分配次数恰为 5（控制页 1 + 数据页 4），非页大小分配次数为 0。
+///
+/// Validate that the hibernator only requests standard-size pages from the
+/// supplied allocator.
+/// - Means: create a hibernator with 4KiB pages and 5 memory pages using a
+///   `ProbeAlloc_` that records every allocation size.
+/// - Criteria: exactly 5 allocations happen (one control page plus four data
+///   pages) and no allocation has a size different from 4KiB.
+#[test]
+fn allocator_only_receives_full_page_requests_() {
+    PROBE_ALLOCS_.store(0, Ordering::SeqCst);
+    PROBE_BAD_.store(0, Ordering::SeqCst);
+    PROBE_PAGE_.store(4096, Ordering::SeqCst);
+    let temp = TempFile_::new_("alloc");
+    let _hib = Hibernator::<u8, ProbeAlloc_>::create_in(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z4KB, 5).expect("valid config"),
+        ProbeAlloc_,
+    )
+    .expect("hibernator creation");
+    assert_eq!(PROBE_ALLOCS_.load(Ordering::SeqCst), 5);
+    assert_eq!(PROBE_BAD_.load(Ordering::SeqCst), 0);
+}

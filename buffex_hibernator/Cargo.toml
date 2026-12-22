@@ -1,0 +1,20 @@
+[package]
+name = "buffex_hibernator"
+version = "0.1.0"
+edition = "2024"
+
+authors = ["lino <lino_snsalias@outlook.com>"]
+description = "使用 compio 异步文件 API 为 buffex PEBB 提供冷页暂存的 hibernator 实现。"
+repository = "https://github.com/ljsnogard/buffex"
+keywords = ["buffer", "pebb", "hibernator", "io"]
+categories = ["algorithms", "filesystem"]
+license.workspace = true
+
+[dependencies]
+buffex = { path = "../buffex" }
+pebb_mq = { path = "../pebb_mq" }
+compio = { version = "0.19.*", features = ["fs"] }
+
+[dev-dependencies]
+compio = { version = "0.19.*", features = ["fs", "macros", "time"] }
+futures-executor = "0.3"

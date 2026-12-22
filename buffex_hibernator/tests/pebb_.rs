@@ -1,0 +1,258 @@
+//! Hibernator 与 PEBB 的端到端集成测试。
+
+use std::{
+    alloc::Global,
+    mem::MaybeUninit,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use pebb_mq::{PageSize, Pebb, PebbConfig, PebbConsumerError, PebbReader, PebbWriter};
+
+use buffex::x_deps::abs_buff::{
+    Demand, TrBuffFlush, TrBuffRead, TrBuffWrite,
+    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+};
+use buffex_hibernator::{Hibernator, HibernatorConfig};
+use futures_executor::block_on;
+
+type TestPebb_ = Pebb<u8, Hibernator<u8>, Global>;
+type TestWriter_<'a> = PebbWriter<&'a TestPebb_, u8, Hibernator<u8>, Global>;
+type TestReader_<'a> = PebbReader<&'a TestPebb_, u8, Hibernator<u8>, Global>;
+
+static NEXT_ID_: AtomicU64 = AtomicU64::new(0);
+
+struct TempFile_ {
+    path_: PathBuf,
+}
+
+impl TempFile_ {
+    fn new_(tag: &str) -> Self {
+        let id = NEXT_ID_.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "buffex_pebb_hibernator_{tag}_{}_{id}.bin",
+            std::process::id()
+        ));
+        TempFile_ { path_: path }
+    }
+
+    fn path_(&self) -> &Path {
+        &self.path_
+    }
+}
+
+impl Drop for TempFile_ {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path_);
+    }
+}
+
+async fn write_all_(writer: &mut TestWriter_<'_>, data: &[u8]) {
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let demand = Demand::no_more_than(data.len() - offset);
+        let some = writer.write_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("PEBB writer should produce a writable segment");
+        let moved = segm.move_items_from(&data[offset..]);
+        assert!(moved > 0, "writable segment must make progress");
+        offset += moved;
+        drop(segm);
+    }
+}
+
+async fn read_exact_(reader: &mut TestReader_<'_>, len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let demand = Demand::no_more_than(len - out.len());
+        let some = reader.read_async(&demand).await;
+        let mut segm = some
+            .pick_left()
+            .expect("PEBB reader should produce a readable segment");
+        let take = segm.least_count();
+        let mut staging = Vec::with_capacity(take);
+        staging.resize_with(take, MaybeUninit::<u8>::uninit);
+        let moved = segm.move_items_to(&mut staging[..]);
+        assert_eq!(moved, take, "segment should consume all reported items");
+        drop(segm);
+        let part: Vec<u8> = staging
+            .into_iter()
+            .map(|item| {
+                // SAFETY: `move_items_to` 已把前 `take` 个槽位初始化为 u8。
+                unsafe { item.assume_init() }
+            })
+            .collect();
+        assert!(!part.is_empty(), "readable segment must make progress");
+        out.extend_from_slice(&part);
+    }
+    out
+}
+
+/// 测试目标：验证 PEBB 淘汰出的冷页确实经 hibernator 文件往返，并保持数据一致。
+/// - 手段：创建自带 I/O 线程的 hibernator 与 PEBB（3 页、水位 1），split 出
+///   写端与读端；读者初始未登记任何页。先写 3000 字节使前两页被淘汰到 hibernator，
+///   确认 hibernator 文件非空，再关闭写端并从页 0 读满全部数据。
+/// - 判断：读出的 3000 字节与输入逐字节一致；关闭后再次读取返回 `Closing`。
+///
+/// Validate that pages evicted by PEBB round-trip through the hibernator file
+/// without changing the byte stream.
+/// - Means: create a hibernator (which owns its I/O thread and compio runtime)
+///   and a 3-page PEBB with high-water 1, split a writer and an initially
+///   unregistered reader, write 3000
+///   bytes so the first two pages are evicted, confirm the hibernator file is
+///   non-empty, close the writer, and read all data from page 0.
+/// - Criteria: the 3000 read bytes match the written bytes exactly; another read
+///   after close reports `Closing`.
+#[compio::test]
+async fn pebb_unregistered_reader_reads_cold_pages_() {
+    let temp = TempFile_::new_("cold");
+    let hib = Hibernator::<u8>::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+    )
+    .expect("hibernator creation");
+    let config = PebbConfig::new(PageSize::Z1KB, 3)
+        .expect("valid page count")
+        .with_high_water(1)
+        .expect("valid high water mark");
+    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let (mut writer, mut reader) = pebb.split().expect("PEBB split");
+
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    write_all_(&mut writer, &data).await;
+    assert!(
+        std::fs::metadata(temp.path_())
+            .expect("hibernator file metadata")
+            .len()
+            > 0,
+        "evicted pages must have reached the backing file"
+    );
+    writer.close_async().await.expect("PEBB close");
+
+    let got = read_exact_(&mut reader, data.len()).await;
+    assert_eq!(got, data);
+    let demand = Demand::no_more_than(1);
+    let tail = reader.read_async(&demand).await;
+    assert!(matches!(
+        tail.pick_right(),
+        Some(PebbConsumerError::Closing)
+    ));
+}
+
+/// 测试目标：验证已经登记在 hot 页上的慢读者在页被淘汰后仍能从 hibernator 读完该页。
+/// - 手段：PEBB 配置为 3 页、水位 1；先写 960 字节，让读者读 1 字节并登记到页 0；
+///   再写 2040 字节迫使页 0 被淘汰但由该读者钉住；随后从偏移 1 读满 2999 字节并
+///   关闭写端。
+/// - 判断：跨过被淘汰页 0 的读取仍得到完整、正确的 3000 字节；最终读取返回
+///   `Closing`；hibernator 文件非空证明淘汰页确实写入了外存。
+///
+/// Validate that a slow reader already registered on a hot page can finish that
+/// page after it is evicted and served by the hibernator.
+/// - Means: configure PEBB with 3 pages and high-water 1, write 960 bytes, let a
+///   reader consume one byte and register on page 0, then write 2040 more bytes
+///   so page 0 is evicted while still pinned by that reader; read the remaining
+///   2999 bytes from offset 1 and close the writer.
+/// - Criteria: the full 3000-byte stream is read correctly across evicted page 0;
+///   a final read reports `Closing`; the non-empty backing file proves the
+///   evicted page was stored externally.
+#[compio::test]
+async fn pebb_registered_reader_finishes_evicted_page_() {
+    let temp = TempFile_::new_("registered");
+    let hib = Hibernator::<u8>::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+    )
+    .expect("hibernator creation");
+    let config = PebbConfig::new(PageSize::Z1KB, 3)
+        .expect("valid page count")
+        .with_high_water(1)
+        .expect("valid high water mark");
+    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let (mut writer, mut reader) = pebb.split().expect("PEBB split");
+
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    write_all_(&mut writer, &data[..960]).await;
+    let first = read_exact_(&mut reader, 1).await;
+    assert_eq!(first, data[..1]);
+
+    write_all_(&mut writer, &data[960..]).await;
+    assert!(
+        std::fs::metadata(temp.path_())
+            .expect("hibernator file metadata")
+            .len()
+            > 0,
+        "evicted pages must have reached the backing file"
+    );
+    writer.close_async().await.expect("PEBB close");
+
+    let rest = read_exact_(&mut reader, data.len() - 1).await;
+    assert_eq!(&rest[..], &data[1..]);
+    let demand = Demand::no_more_than(1);
+    let tail = reader.read_async(&demand).await;
+    assert!(matches!(
+        tail.pick_right(),
+        Some(PebbConsumerError::Closing)
+    ));
+}
+
+/// 测试目标：验证带 hibernator 的 PEBB 写端和读端可以在不同线程并发工作。
+/// - 手段：创建 PEBB 和 hibernator，`split` 后把写端与读端分别移入两个作用域
+///   线程；写线程用 `futures_executor::block_on` 写 3000 字节并关闭，读线程同时在
+///   另一个执行器上读满同样的字节数。
+/// - 判断：写线程与读线程均正常结束；读出的字节与输入一致；最终再读返回
+///   `Closing`；说明 PEBB 与 hibernator 的句柄都不要求调用线程是 compio 线程。
+///
+/// Validate that a PEBB writer and reader backed by the hibernator can work
+/// concurrently on different threads.
+/// - Means: create a PEBB and hibernator, split them, move the writer and reader
+///   into two scoped threads; the writer uses `futures_executor::block_on` to
+///   write 3000 bytes and close, while the reader concurrently drains the same
+///   number of bytes on its own executor.
+/// - Criteria: both threads finish normally, the bytes match, a final read
+///   reports `Closing`, showing neither PEBB nor hibernator requires the caller
+///   thread to be a compio thread.
+#[test]
+fn pebb_writer_and_reader_work_on_different_threads_() {
+    let temp = TempFile_::new_("threads");
+    let hib = Hibernator::<u8>::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+    )
+    .expect("hibernator creation");
+    let config = PebbConfig::new(PageSize::Z1KB, 3)
+        .expect("valid page count")
+        .with_high_water(1)
+        .expect("valid high water mark");
+    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let (mut writer, mut reader) = pebb.split().expect("PEBB split");
+    let data: Vec<u8> = (0..3000u32).map(|i| (i % 251) as u8).collect();
+    let write_data = data.clone();
+    let read_len = data.len();
+
+    std::thread::scope(|scope| {
+        let writer_thread = scope.spawn(move || {
+            block_on(async {
+                write_all_(&mut writer, &write_data).await;
+                writer.close_async().await.expect("PEBB close");
+            });
+        });
+        let reader_thread = scope.spawn(move || {
+            let got = block_on(read_exact_(&mut reader, read_len));
+            let closing = block_on(async {
+                let demand = Demand::no_more_than(1);
+                let tail = reader.read_async(&demand).await;
+                matches!(tail.pick_right(), Some(PebbConsumerError::Closing))
+            });
+            (got, closing)
+        });
+        writer_thread
+            .join()
+            .expect("writer thread should not panic");
+        let (got, closing) = reader_thread
+            .join()
+            .expect("reader thread should not panic");
+        assert_eq!(got, data);
+        assert!(closing);
+    });
+}

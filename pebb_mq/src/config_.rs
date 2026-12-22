@@ -284,6 +284,11 @@ pub enum PebbConfigError {
     },
     /// 单页元素数超出页头 `AtomicU32` 的计数范围。
     CapacityOverflow,
+    /// 元数据 BumpListAlloc 的初始化失败。
+    MetadataAllocatorInitFailed {
+        /// 尝试使用的元数据页大小（字节）。
+        page_size: usize,
+    },
 }
 
 impl fmt::Display for PebbConfigError {
@@ -319,6 +324,10 @@ impl fmt::Display for PebbConfigError {
             Self::CapacityOverflow => {
                 write!(f, "PEBB page capacity exceeds u32 counter range")
             }
+            Self::MetadataAllocatorInitFailed { page_size } => write!(
+                f,
+                "PEBB metadata allocator initialization failed for page size {page_size}"
+            ),
         }
     }
 }

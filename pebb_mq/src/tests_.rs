@@ -222,6 +222,30 @@ async fn lost_after_eviction_() {
 
 dual_runtime_test_!(lost_after_eviction_);
 
+/// 验证强制摘除 reader 页引用后，慢 reader 的页游标仍会压住保留水位。
+/// - 手段：两页水位、四页上限；写满两页再多写 1 字节，使第 0 页淘汰并强制
+///   摘除仍未读完的 reader；不 drop reader，检查核心的 `retain_floor_`。
+/// - 判断：reader 仍在第 0 页，保留水位保持为 0，不会因页引用被摘除而后退到
+///   更旧的 hot page 之后。
+///
+/// Validate that a slow reader's page cursor still holds the retain floor after
+/// its page reference is forcibly detached.
+/// - Means: with high water 2 and max pages 4, write two full pages plus one
+///   byte so page zero is evicted and the unread reader is forcibly detached;
+///   keep the reader alive and inspect the core retain_floor_.
+/// - Criteria: the reader is still on page zero, so the retain floor remains 0
+///   instead of advancing past the reader's page.
+async fn retain_floor_keeps_detached_reader_page_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = vec![0u8; 2 * capacity + 1];
+    write_all_(&mut writer, &data).await;
+    assert_eq!(reader.retain_floor_(), 0);
+}
+
+dual_runtime_test_!(retain_floor_keeps_detached_reader_page_);
+
 /// 验证 close 后 reader 先读完剩余数据，再得到 `Closing`；`flush_async`
 /// 对黑洞立即成功。
 /// - 手段：写入 17 字节，`flush_async` 后 `close_async`，读取全部数据，再读一次。
@@ -299,19 +323,22 @@ async fn try_write_reports_stuffed_when_eviction_needed_() {
 
 dual_runtime_test_!(try_write_reports_stuffed_when_eviction_needed_);
 
-/// 验证生产者在所有页帧都被慢 reader 钉住时会挂起，并在 reader 释放页帧后被唤醒。
-/// - 手段：让 r0 钉住已淘汰的第 0 页、r1 钉住已淘汰的第 1 页；手动 poll 一次
-///   写 future 确认它处于 `Pending`，随后 drop r0 释放页帧，再让同一 future 完成。
-/// - 判断：首次 poll 为 `Pending`；释放页帧后 future 完成并返回长度为 1 的写段。
+/// 验证淘汰完成后空闲慢 reader 被强制摘除页引用，生产者无需等待 reader 释放。
+/// - 手段：两页上限、水位 1；写满第 0 页并让 r0/r1 读取，再写 1 字节触发第 0 页
+///   淘汰；r1 继续读到第 1 页，填满第 1 页后让 writer 需要第 2 页。两个 reader 都
+///   保持存活且没有 drop。
+/// - 判断：writer 的 `write_async` 首次 poll 即返回 `Ready` 并给出长度为 1 的写段，
+///   不再因空闲 reader 仍登记在已淘汰页上而进入 `Pending`。
 ///
-/// Validate that the producer parks while every page frame is pinned by slow
-/// readers and is woken after a reader releases a frame.
-/// - Means: r0 pins evicted page zero and r1 pins evicted page one; poll the
-///   write future once to observe Pending, drop r0 to release a frame, then
-///   await the same future to completion.
-/// - Criteria: the first poll is Pending; after the frame is released the
-///   future completes with a one-slot write segment.
-async fn backpressure_wakes_after_reader_release_() {
+/// Validate that idle slow readers are forcibly detached after eviction so the
+/// producer need not wait for reader release.
+/// - Means: with two pages and high water 1, fill page zero and let r0/r1 read,
+///   write one more byte to evict page zero; r1 advances to page one, drains it,
+///   and then the writer needs page two while both readers remain alive.
+/// - Criteria: the writer's write_async returns Ready on its first poll with a
+///   one-slot segment instead of parking because idle readers still referenced
+///   evicted pages.
+async fn forced_eviction_detaches_idle_readers_() {
     let mut pebb = new_test_pebb_(2, Some(1));
     let capacity = pebb.items_per_page_();
     let (mut writer, mut r0) = pebb.split().expect("first reader");
@@ -323,36 +350,102 @@ async fn backpressure_wakes_after_reader_release_() {
     let _ = read_exact_(&mut r0, 1).await;
     let _ = read_exact_(&mut r1, capacity).await;
 
-    // 第 capacity+1 个字节要求开第 1 页，触发第 0 页淘汰；r0/r1 都还登记在
-    // 第 0 页上，因此第 0 页帧被钉住。
+    // 第 capacity+1 个字节要求开第 1 页，触发第 0 页淘汰；r0/r1 都空闲登记在
+    // 第 0 页上，淘汰完成后它们的页引用应被核心强制摘除。
     write_all_(&mut writer, &[7u8; 1][..]).await;
-    // r1 的游标现在推进到第 1 页并读走 1 个字节，从而登记到第 1 页。
+    // r1 的游标推进到第 1 页并读走 1 个字节，从而登记到第 1 页。
     let _ = read_exact_(&mut r1, 1).await;
 
     // 填满第 1 页。
     let filler = vec![9u8; capacity - 1];
     write_all_(&mut writer, &filler).await;
 
-    // 再写 1 字节需要第 2 页：第 1 页被淘汰（r1 钉住），全部帧都被钉住。
+    // 再写 1 字节需要第 2 页；r1 空闲登记在第 1 页上，但淘汰后应被强制摘除。
     let demand = Demand::no_more_than(1);
     let mut write_fut = pin!(writer.write_async(&demand).into_future());
     let mut cx = Context::from_waker(Waker::noop());
     let first = write_fut.as_mut().poll(&mut cx);
-    assert!(matches!(first, Poll::Pending), "producer should park");
-
-    // 释放第 0 页的页帧：r0 的冷页登记计数归零后触发回收与唤醒。
-    drop(r0);
-
-    let some = write_fut.await;
+    let some = match first {
+        Poll::Ready(some) => some,
+        Poll::Pending => panic!("forced reader detachment should avoid backpressure"),
+    };
     let segm = some
         .pick_left()
-        .expect("writer should resume after a frame is released");
+        .expect("writer should receive a segment after forced eviction");
     assert_eq!(segm.least_count(), 1);
     drop(segm);
+    drop(r0);
     drop(r1);
 }
 
-dual_runtime_test_!(backpressure_wakes_after_reader_release_);
+dual_runtime_test_!(forced_eviction_detaches_idle_readers_);
+
+/// 验证活跃 `PebbSegmRef` 仍会在持有页内切片时钉住页帧，防止悬垂借用。
+/// - 手段：让 r0 与 r1 分别持有第 0 页和第 1 页的未 Drop 读段；填满第 1 页后
+///   让 writer 需要第 2 页，此时两页都已被淘汰但都被活跃读段钉住。先确认写
+///   future 为 `Pending`，再 drop r0 的读段并让同一 future 完成。
+/// - 判断：首个 poll 为 `Pending`；释放一个活跃读段后 writer 完成并得到写段。
+///
+/// Validate that a live PebbSegmRef still pins its page frame while the reader
+/// holds a slice into page memory.
+/// - Means: let r0 and r1 hold un-dropped segments for pages zero and one;
+///   after filling page one, make the writer need page two while both evicted
+///   pages are pinned by live segments. First observe the write future Pending,
+///   then drop r0's segment and await the same future.
+/// - Criteria: the first poll is Pending; after releasing one live segment the
+///   writer completes and receives a segment.
+async fn active_segment_pins_frame_until_drop_() {
+    let mut pebb = new_test_pebb_(2, Some(1));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, mut r0) = pebb.split().expect("first reader");
+    let mut r1 = r0.try_clone().expect("second reader");
+
+    let page0: Vec<u8> = (0..capacity).map(|x| x as u8).collect();
+    write_all_(&mut writer, &page0).await;
+    let seg0 = r0
+        .try_read(&Demand::no_more_than(1))
+        .pick_left()
+        .expect("r0 should hold an active segment on page zero");
+
+    // 触发第 0 页淘汰；r0 的活跃读段会阻止页帧回收，第 1 页被分配。
+    write_all_(&mut writer, &[7u8; 1][..]).await;
+
+    // r1 仍在已淘汰的第 0 页游标；Blackhole 把它推进到第 1 页。
+    let demand = Demand::no_more_than(1);
+    let lost = r1.read_async(&demand).await;
+    match lost.pick_right() {
+        Some(PebbConsumerError::Lost { next_page }) => assert_eq!(next_page, 1),
+        _ => panic!("r1 should skip the evicted page zero"),
+    }
+    let seg1 = r1
+        .try_read(&Demand::no_more_than(1))
+        .pick_left()
+        .expect("r1 should hold an active segment on page one");
+
+    let filler = vec![9u8; capacity - 1];
+    write_all_(&mut writer, &filler).await;
+
+    // 下一次写需要第 2 页：两页都已 EVICTED 且分别被 seg0/seg1 钉住。
+    let mut write_fut = pin!(writer.write_async(&demand).into_future());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        matches!(write_fut.as_mut().poll(&mut cx), Poll::Pending),
+        "live segments must keep the producer parked"
+    );
+
+    drop(seg0);
+    let some = write_fut.await;
+    let segm = some
+        .pick_left()
+        .expect("writer should resume after an active segment is dropped");
+    assert_eq!(segm.least_count(), 1);
+    drop(segm);
+    drop(seg1);
+    drop(r0);
+    drop(r1);
+}
+
+dual_runtime_test_!(active_segment_pins_frame_until_drop_);
 
 /// 验证等待未来页的 reader 会被新页分配定向唤醒。
 /// - 手段：reader 尚无任何页时 poll 一次 `read_async` 确认 Pending；随后
@@ -414,50 +507,83 @@ fn pebb_and_handles_are_send_sync_() {
     assert_send_sync::<PebbWriter<Arc<TestPebb>, u8, Blackhole, Global>>();
 }
 
-/// 验证 PEBB 只向分配器申请整页大小的内存，且不要求分配器实现 Clone/Default。
-/// - 手段：用自定义 `Allocator`（不实现 Clone/Default）创建 PEBB 并触发一次
-///   页分配；分配器记录每次 allocate/deallocate 的 layout 大小。
-/// - 判断：allocate 与 deallocate 都恰好收到 `page_size` 大小，没有小分配。
+/// 验证外部分配器 A 只看到页帧整页、元数据 BumpList 页和一次共享控制块分配。
+/// - 手段：用 4KiB 页大小和记录布局大小的自定义 `Allocator` 创建 PEBB，拆分并
+///   克隆 64 个 reader（迫使元数据 allocator 申请多块 1KiB 页），再写 1 字节触发
+///   一个 4KiB 页帧；析构后检查 allocate/deallocate 的 size 序列。
+/// - 判断：记录中同时有 4KiB 页帧和 1KiB 元数据页；除共享 allocator 控制块和
+///   元数据 arena 的索引页外，所有 allocate/deallocate 大小都属于 {1KiB, 4KiB}，
+///   说明读者槽位等小对象不直接逐个向 A 申请。
 #[test]
-fn allocator_only_sees_whole_pages_() {
-    let page_size = 1024usize;
+fn allocator_sees_frame_pages_and_metadata_pages_() {
+    let frame_size = 4096usize;
+    let meta_size = 1024usize;
     let allocs = Arc::new(Mutex::new(Vec::new()));
     let deallocs = Arc::new(Mutex::new(Vec::new()));
     let alloc = TestAlloc_ {
-        page_size_: page_size,
         alloc_sizes_: allocs.clone(),
         dealloc_sizes_: deallocs.clone(),
     };
-    let cfg = PebbConfig::new(PageSize::new(page_size), 2).unwrap();
+    let cfg = PebbConfig::new(PageSize::new(frame_size), 4).unwrap();
     {
         let mut pebb = Pebb::<u8, Blackhole, TestAlloc_>::new_in(cfg, Blackhole::new(), alloc)
             .expect("valid config");
-        let (mut writer, _reader) = pebb.split().expect("first reader");
+        let (mut writer, reader) = pebb.split().expect("first reader");
+        let mut clones = Vec::with_capacity(63);
+        for _ in 0..63 {
+            clones.push(reader.try_clone().expect("clone reader"));
+        }
         let some = writer.try_write(&Demand::no_more_than(1));
         let segm = some.pick_left().expect("should allocate one page");
         drop(segm);
+        drop(clones);
+        drop(reader);
     }
     let allocs = allocs.lock().unwrap();
     let deallocs = deallocs.lock().unwrap();
-    assert_eq!(&*allocs, &[page_size][..]);
-    assert_eq!(&*deallocs, &[page_size][..]);
+    let odd_allocs = allocs
+        .iter()
+        .copied()
+        .filter(|&size| size != frame_size && size != meta_size)
+        .collect::<Vec<_>>();
+    let odd_deallocs = deallocs
+        .iter()
+        .copied()
+        .filter(|&size| size != frame_size && size != meta_size)
+        .collect::<Vec<_>>();
+    assert!(
+        allocs.contains(&frame_size),
+        "page frame allocation must be visible to A"
+    );
+    assert!(
+        allocs.contains(&meta_size),
+        "metadata allocator pages must be visible to A"
+    );
+    assert!(
+        odd_allocs.len() <= 2,
+        "only the shared allocator control block and the metadata arena's index \
+         page may use other sizes: {odd_allocs:?}"
+    );
+    assert!(
+        odd_deallocs.len() <= 2,
+        "only the shared allocator control block and the metadata arena's index \
+         page may use other sizes: {odd_deallocs:?}"
+    );
+    assert!(deallocs.contains(&frame_size));
 }
 
 struct TestAlloc_ {
-    page_size_: usize,
     alloc_sizes_: Arc<Mutex<Vec<usize>>>,
     dealloc_sizes_: Arc<Mutex<Vec<usize>>>,
 }
 
 unsafe impl Allocator for TestAlloc_ {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-        assert_eq!(layout.size(), self.page_size_);
         self.alloc_sizes_.lock().unwrap().push(layout.size());
         Global.allocate(layout)
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        assert_eq!(layout.size(), self.page_size_);
         self.dealloc_sizes_.lock().unwrap().push(layout.size());
         // SAFETY: `ptr`/`layout` 来自本分配器对 `Global::allocate` 的转发，
         // 调用方保证只归还一次。
@@ -507,9 +633,31 @@ fn try_write_all_(writer: &mut TestWriter<'_>, data: &[u8]) {
     }
 }
 
-struct FailingAlloc_;
+struct FailingAlloc_ {
+    fail_size_: usize,
+}
 
 unsafe impl Allocator for FailingAlloc_ {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == self.fail_size_ {
+            Result::Err(AllocError)
+        } else {
+            Global.allocate(layout)
+        }
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: 非页布局的分配由本分配器的 `Global.allocate` 提供，按相同
+        // 布局归还。
+        unsafe {
+            Global.deallocate(ptr, layout);
+        }
+    }
+}
+
+struct AlwaysFailAlloc_;
+
+unsafe impl Allocator for AlwaysFailAlloc_ {
     fn allocate(&self, _layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         Result::Err(AllocError)
     }
@@ -517,6 +665,26 @@ unsafe impl Allocator for FailingAlloc_ {
     unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {
         debug_assert!(false, "no allocation should have succeeded");
     }
+}
+
+/// 验证元数据分配器初始化失败会映射为配置错误。
+/// - 手段：使用所有分配都失败的 `AlwaysFailAlloc_` 构造 PEBB。
+/// - 判断：返回 `MetadataAllocatorInitFailed { page_size: 1024 }`。
+///
+/// Validate that metadata allocator initialization failure is reported as a
+/// configuration error.
+/// - Means: construct PEBB with an allocator whose every allocation fails.
+/// - Criteria: construction returns MetadataAllocatorInitFailed with page_size
+///   1024.
+#[test]
+fn metadata_allocator_init_failure_is_reported_() {
+    let cfg = PebbConfig::new(PageSize::Z1KB, 2).expect("valid config");
+    let result =
+        Pebb::<u8, Blackhole, AlwaysFailAlloc_>::new_in(cfg, Blackhole::new(), AlwaysFailAlloc_);
+    assert!(matches!(
+        result,
+        Err(super::PebbConfigError::MetadataAllocatorInitFailed { page_size: 1024 })
+    ));
 }
 
 /// 验证配置错误：页大小非法、页数太少、零大小元素都被拒绝。
@@ -680,7 +848,8 @@ fn consumer_state_tracks_remaining_until_eof_() {
 }
 
 /// 验证页分配失败会返回 `OutOfMemory`，且预留的页帧名额会回滚。
-/// - 手段：使用总是失败的分配器连续三次调用 `try_write`，每次都需要申请新页。
+/// - 手段：使用 4KiB 页大小和一个只让 4KiB 页布局申请失败、其余（元数据）布局
+///   转发给 `Global` 的分配器，连续三次调用 `try_write`。
 /// - 判断：三次均返回 `OutOfMemory`；若名额未回滚，`max_pages = 2` 时第三次会
 ///   变成无可用名额的 `Stuffed`。
 ///
@@ -692,10 +861,13 @@ fn consumer_state_tracks_remaining_until_eof_() {
 ///   max_pages = 2 the third call would instead become Stuffed.
 #[test]
 fn allocation_failure_reports_out_of_memory_() {
-    let cfg = PebbConfig::new(PageSize::Z1KB, 2).expect("valid config");
-    let mut pebb =
-        Pebb::<u8, Blackhole, FailingAlloc_>::new_in(cfg, Blackhole::new(), FailingAlloc_)
-            .expect("valid config");
+    let cfg = PebbConfig::new(PageSize::Z4KB, 2).expect("valid config");
+    let mut pebb = Pebb::<u8, Blackhole, FailingAlloc_>::new_in(
+        cfg,
+        Blackhole::new(),
+        FailingAlloc_ { fail_size_: 4096 },
+    )
+    .expect("valid config");
     let (mut writer, _reader) = pebb.split().expect("split succeeds");
     for _ in 0..3 {
         let some = writer.try_write(&Demand::no_more_than(1));
@@ -912,6 +1084,7 @@ fn page_gate_rejects_full_and_evicting_() {
         written_: AtomicU32::new(0),
         page_: AtomicU64::new(0),
         all_next_: AtomicPtr::new(core::ptr::null_mut()),
+        readers_head_: AtomicPtr::new(core::ptr::null_mut()),
     };
     let dummy = 0u8;
     let handle = PageHandle::<u8> {

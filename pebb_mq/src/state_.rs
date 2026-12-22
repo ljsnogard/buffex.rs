@@ -4,7 +4,8 @@
 //! 串成一条侵入式链表。由于页数受 `max_pages` 限制，按页遍历这条链表即可完成
 //! 页号查找、hot page 选择、最近 reader 进度计算与空闲页帧查找。
 //!
-//! 向分配器申请的只有整页大小的内存；复用页帧时保留链表链接，只重置页头状态。
+//! 页帧只向 `A` 申请整页大小的内存；reader 槽位等小块控制结构由以 `A` 为
+//! backing 的 `BumpListAlloc` 分配。复用页帧时保留链表链接，只重置页头状态。
 
 use alloc::alloc::{Allocator, Global};
 use core::{
@@ -16,20 +17,28 @@ use core::{
 };
 
 use atomic_sync::mutex::preemptive::SpinningMutexOwned;
+use bumplist_alloc::{BigPage, BumpListAlloc, MostFullFirst, PageSize as MetaPageSize};
 
 use super::{
     config_::{PebbConfig, PebbConfigError, validate_page_size_},
     error_::PebbConsumerError,
     hib_::{Blackhole, PageSpec, TrHibernator, TrHibernatorRead},
     page_::{
-        FREE_PAGE_, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED, STATE_EVICTING,
-        STATE_MASK, STATE_SEALED, STATE_WRITING, init_new_page_header_, is_hot_state_,
-        reset_page_header_,
+        AttachError, FREE_PAGE_, PageHandle, PageHeader, PageNo, READER_MASK, STATE_EVICTED,
+        STATE_EVICTING, STATE_MASK, STATE_SEALED, STATE_WRITING, init_new_page_header_,
+        is_hot_state_, reset_page_header_,
     },
     park_::WaitQueue,
     reader_::PebbReader,
+    reader_slot_::ReaderSlot_,
+    shared_alloc_::SharedAlloc_,
     writer_::PebbWriter,
 };
+
+/// reader 槽位等控制结构使用的元数据页大小。
+const META_PAGE_SIZE_: MetaPageSize = MetaPageSize::P1K;
+/// 元数据分配器类型：普通页承载小对象；超过普通页容量的元数据请求走 BigPage。
+type MetaAlloc_<A> = BumpListAlloc<BigPage<MostFullFirst>, SharedAlloc_<A>>;
 
 /// 页内数据区需要的对齐：同时满足页头与 `T` 的对齐要求。
 const fn page_align_<T>() -> usize {
@@ -107,6 +116,8 @@ where
     retain_floor_: PageNo,
     max_pages_: usize,
     pub(crate) high_water_: usize,
+    /// 所有存活 reader 槽位的双向链表表头。
+    readers_head_: Option<NonNull<ReaderSlot_>>,
 }
 
 impl<T> CoreState<T>
@@ -124,6 +135,7 @@ where
             retain_floor_: 0,
             max_pages_: config.max_pages_(),
             high_water_: config.high_water_(),
+            readers_head_: Option::None,
         }
     }
 
@@ -131,7 +143,11 @@ where
     // 页帧与侵入式链表
     // ------------------------------------------------------------------
 
-    fn page_handle_from_header_(&self, header: NonNull<PageHeader>, page: PageNo) -> PageHandle<T> {
+    pub(crate) fn page_handle_from_header_(
+        &self,
+        header: NonNull<PageHeader>,
+        page: PageNo,
+    ) -> PageHandle<T> {
         let base = header.as_ptr().cast::<u8>();
         let data =
             unsafe { NonNull::new_unchecked(base.add(page_data_offset_::<T>()).cast::<T>()) };
@@ -262,6 +278,117 @@ where
         Option::None
     }
 
+    /// 把 reader 槽位加入全部存活 reader 链表。
+    pub(crate) fn reader_add_(&mut self, slot: NonNull<ReaderSlot_>) {
+        // SAFETY: `slot` 由 `Pebb` 的元数据 allocator 分配，并在对应 reader
+        // 析构前保持有效；所有链表修改都在核心锁内。
+        unsafe {
+            let s = slot.as_ptr();
+            (*s).all_prev_ = Option::None;
+            (*s).all_next_ = self.readers_head_;
+            if let Option::Some(head) = self.readers_head_ {
+                (*head.as_ptr()).all_prev_ = Option::Some(slot);
+            }
+            self.readers_head_ = Option::Some(slot);
+        }
+    }
+
+    /// 把 reader 槽位从全部存活 reader 链表中移除。
+    pub(crate) fn reader_remove_(&mut self, slot: NonNull<ReaderSlot_>) {
+        // SAFETY: `slot` 必须仍在本链表中；核心锁串行化所有链表修改。
+        unsafe {
+            let s = slot.as_ptr();
+            let prev = (*s).all_prev_.take();
+            let next = (*s).all_next_.take();
+            match prev {
+                Option::Some(prev) => (*prev.as_ptr()).all_next_ = next,
+                Option::None => self.readers_head_ = next,
+            }
+            if let Option::Some(next) = next {
+                (*next.as_ptr()).all_prev_ = prev;
+            }
+        }
+    }
+
+    /// 把一个已登记的 reader 槽位挂到页的 reader 反向索引链表头。
+    ///
+    /// 成功时同时增加页头 reader 计数；调用方负责随后更新保留水位。
+    pub(crate) fn reader_attach_page_(
+        &mut self,
+        slot: NonNull<ReaderSlot_>,
+        handle: PageHandle<T>,
+    ) -> Result<(), AttachError> {
+        handle.try_attach_reader_()?;
+        // SAFETY: `slot` 是本核心拥有的 reader 槽位；页头由成功登记后的 reader
+        // 计数钉住；链表修改都在核心锁内。
+        unsafe {
+            let s = slot.as_ptr();
+            (*s).page_ = handle.page_;
+            (*s).page_header_ = Option::Some(handle.header_);
+            let header = handle.header_.as_ref();
+            let old = header.readers_head_.load(Ordering::Relaxed);
+            (*s).page_prev_ = Option::None;
+            (*s).page_next_ = NonNull::new(old);
+            if let Option::Some(next) = (*s).page_next_ {
+                (*next.as_ptr()).page_prev_ = Option::Some(slot);
+            }
+            header.readers_head_.store(s, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// 把 reader 槽位从当前页解除登记；保留槽位中的 `page_`/`offset_`。
+    ///
+    /// 返回被解除的页句柄及解除后的页状态字，供调用方在核心锁外决定回收。
+    pub(crate) fn reader_detach_page_(
+        &mut self,
+        slot: NonNull<ReaderSlot_>,
+    ) -> Option<(PageHandle<T>, u32)> {
+        // SAFETY: 槽位在 reader 存活期间有效；页头由槽位的 reader 登记钉住。
+        unsafe {
+            let s = slot.as_ptr();
+            let header = (*s).page_header_.take()?;
+            let prev = (*s).page_prev_.take();
+            let next = (*s).page_next_.take();
+            match prev {
+                Option::Some(prev) => (*prev.as_ptr()).page_next_ = next,
+                Option::None => {
+                    header.as_ref().readers_head_.store(
+                        next.map_or(core::ptr::null_mut(), |next| next.as_ptr()),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+            if let Option::Some(next) = next {
+                (*next.as_ptr()).page_prev_ = prev;
+            }
+            let page = (*s).page_;
+            let handle = self.page_handle_from_header_(header, page);
+            let new_gate = handle.detach_reader_();
+            Option::Some((handle, new_gate))
+        }
+    }
+
+    /// 在页已进入 `EVICTED` 后摘除所有没有活跃读段的 reader 登记。
+    ///
+    /// 持有活跃读段的 reader 会继续保留页引用，直到对应读段 Drop；返回摘除
+    /// 后的页状态字。
+    pub(crate) fn reader_force_detach_idle_(&mut self, header: NonNull<PageHeader>) -> u32 {
+        // SAFETY: `header` 指向仍存活的页；反向索引只包含本核心的 reader 槽位；
+        // 遍历时先保存后继，摘除当前槽位不会使后继失效。
+        unsafe {
+            let mut cur = header.as_ref().readers_head_.load(Ordering::Relaxed);
+            while let Option::Some(slot) = NonNull::new(cur) {
+                let next = (*slot.as_ptr()).page_next_;
+                if (*slot.as_ptr()).active_segments_ == 0 {
+                    let _ = self.reader_detach_page_(slot);
+                }
+                cur = next.map_or(core::ptr::null_mut(), |next| next.as_ptr());
+            }
+            header.as_ref().gate_.load(Ordering::Acquire)
+        }
+    }
+
     // ------------------------------------------------------------------
     // hot page 与淘汰
     // ------------------------------------------------------------------
@@ -367,14 +494,25 @@ where
         }
     }
 
-    /// 最近 reader 进度：取所有仍有 reader 登记的页号最小值。
+    /// 最近 reader 进度：取所有存活 reader 槽位页号的最小值。
     ///
-    /// 已 `EVICTED` 的页在 reader 读完该页前保留登记，因此慢读者跨过淘汰页时
-    /// 仍能压住保留水位；没有 reader 登记时退化为最旧的 hot page，再退化为
+    /// reader 被强制摘除页引用后槽位仍保留原页号，因此慢读者跨过淘汰页时
+    /// 仍能压住保留水位；没有 reader 时退化为最旧的 hot page，再退化为
     /// `next_page_`。
     pub(crate) fn recompute_retain_floor_(&mut self) {
         let mut min_reader: Option<PageNo> = Option::None;
         let mut min_hot: Option<PageNo> = Option::None;
+        let mut slot_cur = self.readers_head_;
+        while let Option::Some(slot) = slot_cur {
+            // SAFETY: 槽位由本核心的 reader 持有，直到该 reader 析构前均有效。
+            unsafe {
+                let s = slot.as_ref();
+                if min_reader.is_none_or(|old| s.page_ < old) {
+                    min_reader = Option::Some(s.page_);
+                }
+                slot_cur = s.all_next_;
+            }
+        }
         let mut cur = self.frames_head_;
         while let Option::Some(header) = cur {
             // SAFETY: `header` 指向本核心仍然存活的页帧。
@@ -386,13 +524,8 @@ where
                     NonNull::new(h.all_next_.load(Ordering::Relaxed)),
                 )
             };
-            if page != FREE_PAGE_ {
-                if (gate & READER_MASK) != 0 && min_reader.is_none_or(|old| page < old) {
-                    min_reader = Option::Some(page);
-                }
-                if is_hot_state_(gate) && min_hot.is_none_or(|old| page < old) {
-                    min_hot = Option::Some(page);
-                }
+            if page != FREE_PAGE_ && is_hot_state_(gate) && min_hot.is_none_or(|old| page < old) {
+                min_hot = Option::Some(page);
             }
             cur = next;
         }
@@ -407,6 +540,7 @@ where
 ///
 /// 构造时 hibernator 总入口 `H` 会被拆成唯一写端和共享读端：写端保存在
 /// `Pebb` 内，只能通过 `PebbWriter` 访问；读端由所有 `PebbReader` 共享。
+/// 外部分配器 `A` 同时作为页帧 allocator 和元数据 `BumpListAlloc` 的 backing。
 ///
 /// # Examples
 ///
@@ -420,14 +554,18 @@ pub struct Pebb<T = u8, H = Blackhole, A = Global>
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     hib_writer_: UnsafeCell<H::Writer>,
     hib_reader_: H::Reader,
     /// 单页元素数；与 `CoreState::max_pages_`（页帧数量上限）不同。
     items_per_page_: usize,
     core_: SpinningMutexOwned<CoreState<T>>,
-    alloc_: A,
+    /// 外部分配器的共享句柄；页帧仍直接通过它对整页申请/归还。
+    alloc_: SharedAlloc_<A>,
+    /// 以同一个外部分配器为 backing 的元数据 allocator，只分配页帧以外的
+    /// 控制结构（当前为 reader 槽位）。
+    meta_alloc_: MetaAlloc_<A>,
     /// 已校验的整页分配布局；供 `A::allocate`/`deallocate` 使用。
     page_layout_: CoreLayout,
 
@@ -481,13 +619,14 @@ impl<T, H, A> Pebb<T, H, A>
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     /// 用指定分配器构造 PEBB。
     ///
     /// 页大小必须是 1KiB..=4GiB 之间的 2 的幂，否则返回
-    /// [`PebbConfigError::InvalidPageSize`]。只向分配器申请整页大小的内存，
-    /// 不要求 `A: Clone` 或 `A: Default`。
+    /// [`PebbConfigError::InvalidPageSize`]。页帧仍只向 `A` 申请整页内存；页帧
+    /// 以外的控制结构通过以 `A` 为 backing 的 `BumpListAlloc` 分配。`A` 需要
+    /// `Send` 以便作为元数据分配器的 backing；不要求 `A: Clone` 或 `A: Default`。
     ///
     /// # Examples
     ///
@@ -508,6 +647,16 @@ where
         let capacity = page_capacity_::<T>(page_size)?;
         let page_layout = CoreLayout::from_size_align(page_size, page_align_::<T>())
             .map_err(|_| PebbConfigError::InvalidPageSize { bytes: page_size })?;
+        let alloc = SharedAlloc_::new_(alloc).map_err(|_| {
+            PebbConfigError::MetadataAllocatorInitFailed {
+                page_size: META_PAGE_SIZE_.bytes(),
+            }
+        })?;
+        let meta_alloc =
+            BumpListAlloc::with_policy::<BigPage<MostFullFirst>>(alloc.clone(), META_PAGE_SIZE_)
+                .map_err(|_| PebbConfigError::MetadataAllocatorInitFailed {
+                    page_size: META_PAGE_SIZE_.bytes(),
+                })?;
         let (hib_writer, hib_reader) = hibernator.split(PageSpec::new(capacity));
         let core = CoreState::new_(config);
         let pebb: Self = Pebb {
@@ -516,6 +665,7 @@ where
             items_per_page_: capacity,
             core_: SpinningMutexOwned::new_owned(core),
             alloc_: alloc,
+            meta_alloc_: meta_alloc,
             page_layout_: page_layout,
             read_tail_waits_: WaitQueue::new(),
             read_evict_waits_: WaitQueue::new(),
@@ -627,6 +777,30 @@ where
         Ok(base.cast::<PageHeader>())
     }
 
+    /// 从元数据分配器申请一个 reader 槽位；返回未初始化的内存。
+    pub(crate) fn alloc_reader_slot_(&self) -> Result<NonNull<ReaderSlot_>, ()> {
+        let layout = CoreLayout::new::<ReaderSlot_>();
+        let allocation = self.meta_alloc_.allocate(layout).map_err(|_| ())?;
+        Ok(allocation.cast::<ReaderSlot_>())
+    }
+
+    /// 初始化刚申请到的 reader 槽位。
+    pub(crate) fn init_reader_slot_(&self, slot: NonNull<ReaderSlot_>) {
+        // SAFETY: `slot` 是 `alloc_reader_slot_` 返回的未初始化内存，布局匹配。
+        unsafe {
+            slot.as_ptr().write(ReaderSlot_::new_());
+        }
+    }
+
+    /// 归还一个已经从核心 reader 链表中移除的 reader 槽位。
+    pub(crate) unsafe fn dealloc_reader_slot_(&self, slot: NonNull<ReaderSlot_>) {
+        // SAFETY: 调用方保证槽位已从所有链表中移除，且按本函数匹配的布局申请。
+        unsafe {
+            self.meta_alloc_
+                .deallocate(slot.cast::<u8>(), CoreLayout::new::<ReaderSlot_>());
+        }
+    }
+
     pub(crate) fn hib_reader_(&self) -> &H::Reader {
         &self.hib_reader_
     }
@@ -653,6 +827,11 @@ where
 
     pub(crate) fn write_epoch_ref_(&self) -> &AtomicU64 {
         &self.write_epoch_
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_floor_(&self) -> PageNo {
+        self.with_core_(|s| s.retain_floor_)
     }
 
     pub(crate) fn read_tail_waits_(&self) -> &WaitQueue {
@@ -799,14 +978,8 @@ where
         }
     }
 
-    /// 重新扫描所有页帧并发布最近 reader 的进度提示。
-    pub(crate) fn refresh_retain_(&self) {
-        self.with_core_(|s| s.recompute_retain_floor_());
-        self.publish_retain_();
-    }
-
-    /// 完成当前正在进行的淘汰：状态 `EVICTING -> EVICTED`；若无 reader 则
-    /// 回收页帧。
+    /// 完成当前正在进行的淘汰：状态 `EVICTING -> EVICTED`；强制摘除没有活跃
+    /// 读段的 reader 引用，若页不再被任何 reader 引用则立即回收页帧。
     pub(crate) fn finish_eviction_(&self, handle: PageHandle<T>) {
         let mut recycle = false;
         self.with_core_(|s| {
@@ -814,7 +987,8 @@ where
                 s.evicting_ = Option::None;
             }
             match handle.try_transition_(STATE_EVICTING, STATE_EVICTED) {
-                Result::Ok(new_gate) => {
+                Result::Ok(_) => {
+                    let new_gate = s.reader_force_detach_idle_(handle.header_);
                     if (new_gate & READER_MASK) == 0 {
                         recycle = true;
                     }
@@ -836,8 +1010,7 @@ where
 
     /// 把已确认无人访问的页帧标记为可复用，并 drop 其中的 `T`。
     ///
-    /// 页帧保留在全部页帧链表中，供后续分配复用或 `Pebb` 销毁时统一归还；
-    /// 不向分配器申请/归还小块内存。
+    /// 页帧保留在全部页帧链表中，供后续分配复用或 `Pebb` 销毁时统一归还。
     pub(crate) fn recycle_frame_(&self, handle: PageHandle<T>) {
         // SAFETY: 调用方只在页已 EVICTED、reader 数为 0，或整个 Pebb 正在
         // 销毁时调用。
@@ -845,6 +1018,19 @@ where
             handle.drop_items_();
         }
         self.with_core_(|s| {
+            debug_assert_eq!(
+                handle.gate_() & READER_MASK,
+                0,
+                "recycle_frame_ called while readers are still registered"
+            );
+            debug_assert!(
+                handle
+                    .header_()
+                    .readers_head_
+                    .load(Ordering::Relaxed)
+                    .is_null(),
+                "recycle_frame_ called with non-empty reader reverse index"
+            );
             handle.header_().page_.store(FREE_PAGE_, Ordering::Release);
             s.recompute_retain_floor_();
         });
@@ -869,7 +1055,7 @@ impl<T, H, A> Drop for Pebb<T, H, A>
 where
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     fn drop(&mut self) {
         let data_offset = page_data_offset_::<T>();

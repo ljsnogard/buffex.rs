@@ -1,6 +1,7 @@
-//! PEBB reader：独立页游标、try_clone、hot/冷页读取与 `TrBuffRead` 实现。
+//! PEBB reader：核心托管的读者槽位、独立页游标、try_clone、hot/冷页读取与
+//! `TrBuffRead` 实现。
 
-use core::{borrow::Borrow, marker::PhantomData};
+use core::{borrow::Borrow, marker::PhantomData, ptr::NonNull, sync::atomic::Ordering};
 
 use alloc::alloc::Allocator;
 
@@ -21,17 +22,10 @@ use super::{
         STATE_SEALED, STATE_WRITING,
     },
     park_::ParkAsync,
+    reader_slot_::{ReaderHandle_, ReaderSlot_},
     segm_::PebbSegmRef,
-    state_::{PageClass, Pebb},
+    state_::{CoreState, PageClass, Pebb},
 };
-
-/// Reader 的本地状态：页号、页内偏移，以及当前登记到的页句柄（若页仍在
-/// 页帧中）。reader 自己管理每页读取进度，核心不再维护 reader 槽位数组。
-struct ReaderState_<T> {
-    page_: PageNo,
-    offset_: usize,
-    page_ref_: Option<PageHandle<T>>,
-}
 
 type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 
@@ -41,6 +35,9 @@ type ReaderMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 /// 当前页被淘汰后，reader 在冷页时转向 hibernator；黑洞 hibernator 会把
 /// 游标直接推进到仍可读的页首并返回一次
 /// [`PebbConsumerError::Lost`]。
+///
+/// reader 的可变状态由 PEBB 核心的 reader 槽位托管；核心可以在页淘汰完成
+/// 后强制摘除空闲 reader 的页引用，同时保留其 `(page, offset)` 游标。
 ///
 /// # Examples
 ///
@@ -57,10 +54,10 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     shared_: S,
-    state_: ReaderState_<T>,
+    handle_: ReaderHandle_,
     _marker_: ReaderMarker_<T, H, A>,
 }
 
@@ -69,21 +66,33 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     pub(crate) fn new_(shared: S) -> Result<Self, PebbConsumerError<H::Error>> {
         let pebb = shared.borrow();
-        let (page, page_ref) = pebb.with_core_(|s| {
+        let slot = pebb
+            .alloc_reader_slot_()
+            .map_err(|_| PebbConsumerError::OutOfMemory)?;
+        pebb.init_reader_slot_(slot);
+        let result = pebb.with_core_(|s| {
+            // SAFETY: `slot` 是本 PEBB 的元数据 allocator 刚申请并初始化的槽位；
+            // 在核心锁内加入链表后，直到 reader 析构前都不会被归还。
+            unsafe {
+                let p = slot.as_ptr();
+                (*p).page_ = s.next_page_;
+                (*p).offset_ = 0;
+            }
+            s.reader_add_(slot);
             let mut handle = s.oldest_hot_handle_();
             loop {
                 match handle {
-                    Option::Some(h) => match h.try_attach_reader_() {
+                    Option::Some(h) => match s.reader_attach_page_(slot, h) {
                         Result::Ok(()) => {
-                            let page = h.page_;
                             s.recompute_retain_floor_();
-                            return Result::Ok((page, Option::Some(h)));
+                            break;
                         }
                         Result::Err(AttachError::Full) => {
+                            s.reader_remove_(slot);
                             return Result::Err(PebbConsumerError::TooManyReaders {
                                 page: h.page_,
                             });
@@ -93,22 +102,25 @@ where
                         }
                     },
                     Option::None => {
-                        return Result::Ok((s.next_page_, Option::None));
+                        s.recompute_retain_floor_();
+                        break;
                     }
                 }
             }
-        })?;
-        if page_ref.is_some() {
-            pebb.publish_retain_();
+            Result::Ok(())
+        });
+        if let Result::Err(err) = result {
+            // SAFETY: 槽位已从核心 reader 链表中移除，且尚未交给 PebbReader。
+            unsafe {
+                pebb.dealloc_reader_slot_(slot);
+            }
+            return Result::Err(err);
         }
+        pebb.publish_retain_();
         pebb.add_reader_();
-        Ok(PebbReader {
+        Result::Ok(PebbReader {
             shared_: shared,
-            state_: ReaderState_ {
-                page_: page,
-                offset_: 0,
-                page_ref_: page_ref,
-            },
+            handle_: ReaderHandle_ { slot_: slot },
             _marker_: PhantomData,
         })
     }
@@ -137,33 +149,50 @@ where
         S: Clone,
     {
         let pebb = self.shared_.borrow();
-        let (page, offset, page_ref) = pebb.with_core_(|s| {
-            let page_ref = match s.classify_page_(self.state_.page_) {
-                PageClass::Hot(h) => match h.try_attach_reader_() {
-                    Result::Ok(()) => Option::Some(h),
+        let slot = pebb
+            .alloc_reader_slot_()
+            .map_err(|_| PebbConsumerError::OutOfMemory)?;
+        pebb.init_reader_slot_(slot);
+        let source = self.handle_.slot_;
+        let result = pebb.with_core_(|s| {
+            // SAFETY: source 是当前仍存活 reader 的槽位；核心锁串行化槽位访问。
+            let (page, offset) = unsafe {
+                let p = source.as_ptr();
+                ((*p).page_, (*p).offset_)
+            };
+            // SAFETY: 同 `new_`；新槽位已初始化并在核心锁内加入 reader 链表。
+            unsafe {
+                let p = slot.as_ptr();
+                (*p).page_ = page;
+                (*p).offset_ = offset;
+            }
+            s.reader_add_(slot);
+            match s.classify_page_(page) {
+                PageClass::Hot(h) => match s.reader_attach_page_(slot, h) {
+                    Result::Ok(()) => {}
                     Result::Err(AttachError::Full) => {
+                        s.reader_remove_(slot);
                         return Result::Err(PebbConsumerError::TooManyReaders { page: h.page_ });
                     }
-                    Result::Err(AttachError::NotHot) => Option::None,
+                    Result::Err(AttachError::NotHot) => {}
                 },
-                PageClass::Evicting | PageClass::Cold | PageClass::Future => Option::None,
-            };
-            if page_ref.is_some() {
-                s.recompute_retain_floor_();
+                PageClass::Evicting | PageClass::Cold | PageClass::Future => {}
             }
-            Result::Ok((self.state_.page_, self.state_.offset_, page_ref))
-        })?;
-        if page_ref.is_some() {
-            pebb.publish_retain_();
+            s.recompute_retain_floor_();
+            Result::Ok(())
+        });
+        if let Result::Err(err) = result {
+            // SAFETY: 槽位已从核心 reader 链表中移除，且尚未交给新 PebbReader。
+            unsafe {
+                pebb.dealloc_reader_slot_(slot);
+            }
+            return Result::Err(err);
         }
+        pebb.publish_retain_();
         pebb.add_reader_();
-        Ok(PebbReader {
+        Result::Ok(PebbReader {
             shared_: self.shared_.clone(),
-            state_: ReaderState_ {
-                page_: page,
-                offset_: offset,
-                page_ref_: page_ref,
-            },
+            handle_: ReaderHandle_ { slot_: slot },
             _marker_: PhantomData,
         })
     }
@@ -172,31 +201,110 @@ where
         self.shared_.borrow()
     }
 
-    pub(crate) fn commit_read_(&mut self, amount: usize) {
-        debug_assert!(self.state_.offset_ + amount <= self.shared_ref_().items_per_page_());
-        self.state_.offset_ += amount;
+    fn slot_cursor_(&self) -> (PageNo, usize) {
+        let pebb = self.shared_ref_();
+        let slot = self.handle_.slot_;
+        pebb.with_core_(|_s| {
+            // SAFETY: 槽位由本 reader 持有，核心锁串行化访问。
+            unsafe {
+                let p = slot.as_ptr();
+                ((*p).page_, (*p).offset_)
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retain_floor_(&self) -> PageNo {
+        self.shared_ref_().retain_floor_()
+    }
+
+    pub(crate) fn commit_read_cold_(&mut self, amount: usize) {
+        let pebb = self.shared_ref_();
+        let cap = pebb.items_per_page_();
+        let slot = self.handle_.slot_;
+        pebb.with_core_(|_s| {
+            // SAFETY: 槽位由本 reader 持有；冷页读段不持有页内借用。
+            unsafe {
+                let p = slot.as_ptr();
+                debug_assert!((*p).offset_ + amount <= cap);
+                (*p).offset_ += amount;
+            }
+        });
+    }
+
+    pub(crate) fn commit_read_hot_(&mut self, amount: usize) {
+        let pebb = self.shared_ref_();
+        let cap = pebb.items_per_page_();
+        let slot = self.handle_.slot_;
+        let mut recycle = Option::None;
+        pebb.with_core_(|s| {
+            // SAFETY: 槽位由本 reader 持有；活跃读段计数保证页帧不会被提前回收。
+            unsafe {
+                let p = slot.as_ptr();
+                debug_assert!((*p).offset_ + amount <= cap);
+                (*p).offset_ += amount;
+                debug_assert!((*p).active_segments_ > 0);
+                (*p).active_segments_ -= 1;
+                if let Option::Some(header) = (*p).page_header_
+                    && (header.as_ref().gate_.load(Ordering::Acquire) & STATE_MASK) == STATE_EVICTED
+                    && (*p).active_segments_ == 0
+                    && let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                    && (new_gate & STATE_MASK) == STATE_EVICTED
+                    && (new_gate & READER_MASK) == 0
+                {
+                    recycle = Option::Some(handle);
+                }
+            }
+        });
+        if let Option::Some(handle) = recycle {
+            pebb.recycle_frame_(handle);
+        }
     }
 
     fn skip_to_page_(&mut self, next_page: PageNo) {
-        self.release_page_ref_();
-        self.state_.page_ = next_page;
-        self.state_.offset_ = 0;
-    }
-
-    fn release_page_ref_(&mut self) {
-        if let Option::Some(handle) = self.state_.page_ref_.take() {
-            let new_gate = handle.detach_reader_();
-            if (new_gate & STATE_MASK) == STATE_EVICTED && (new_gate & READER_MASK) == 0 {
-                self.shared_ref_().recycle_frame_(handle);
-            } else {
-                self.shared_ref_().refresh_retain_();
+        let pebb = self.shared_ref_();
+        let slot = self.handle_.slot_;
+        let mut recycle = Option::None;
+        pebb.with_core_(|s| {
+            if let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                && (new_gate & STATE_MASK) == STATE_EVICTED
+                && (new_gate & READER_MASK) == 0
+            {
+                recycle = Option::Some(handle);
             }
+            // SAFETY: 槽位由本 reader 持有；核心锁串行化访问。
+            unsafe {
+                let p = slot.as_ptr();
+                (*p).page_ = next_page;
+                (*p).offset_ = 0;
+            }
+            s.recompute_retain_floor_();
+        });
+        if let Option::Some(handle) = recycle {
+            pebb.recycle_frame_(handle);
+        } else {
+            pebb.publish_retain_();
         }
     }
 
     fn read_decision_(&mut self, demand: &Demand<usize>) -> ReadDecision_<T, H::Error> {
-        let pebb = self.shared_.borrow();
-        read_decision_inner_(pebb, &mut self.state_, demand)
+        let pebb = self.shared_ref_();
+        let slot = self.handle_.slot_;
+        let cap = pebb.items_per_page_();
+        let closed = pebb.is_producer_closed_();
+        let (decision, recycle, retain_dirty) = pebb.with_core_(|s| {
+            let out = read_decision_locked_(s, slot, demand, cap, closed);
+            if out.retain_dirty_ {
+                s.recompute_retain_floor_();
+            }
+            (out.decision_, out.recycle_, out.retain_dirty_)
+        });
+        if let Option::Some(handle) = recycle {
+            pebb.recycle_frame_(handle);
+        } else if retain_dirty {
+            pebb.publish_retain_();
+        }
+        decision
     }
 
     fn try_read_<'f>(
@@ -209,7 +317,7 @@ where
                 start_,
                 take_,
             } => {
-                // SAFETY: `handle_` 对应的页由本 reader 的登记计数钉住；页内
+                // SAFETY: `handle_` 对应的页由本 reader 的活跃读段计数钉住；页内
                 // 数据在页状态不超过 `EVICTING` 时保持不变，且 `start_+take_`
                 // 在页容量内。当前 `&mut self` 借用保证页内切片只在本次段
                 // 生命周期内使用。
@@ -231,11 +339,33 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     fn drop(&mut self) {
-        self.release_page_ref_();
-        self.shared_ref_().remove_reader_();
+        let pebb = self.shared_ref_();
+        let slot = self.handle_.slot_;
+        let mut recycle = Option::None;
+        pebb.with_core_(|s| {
+            if let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                && (new_gate & STATE_MASK) == STATE_EVICTED
+                && (new_gate & READER_MASK) == 0
+            {
+                recycle = Option::Some(handle);
+            }
+            s.reader_remove_(slot);
+            s.recompute_retain_floor_();
+        });
+        if let Option::Some(handle) = recycle {
+            pebb.recycle_frame_(handle);
+        } else {
+            pebb.publish_retain_();
+        }
+        // SAFETY: 槽位已从核心 reader 链表和页反向索引中移除，且本 reader
+        // 的最后一个句柄正在析构。
+        unsafe {
+            pebb.dealloc_reader_slot_(slot);
+        }
+        pebb.remove_reader_();
     }
 }
 
@@ -260,143 +390,219 @@ enum ReadDecision_<T, E> {
     Error(PebbConsumerError<E>),
 }
 
-fn release_page_ref_<T, H, A>(pebb: &Pebb<T, H, A>, state: &mut ReaderState_<T>)
-where
-    T: Clone,
-    H: TrHibernator<T>,
-    A: Allocator,
-{
-    if let Option::Some(handle) = state.page_ref_.take() {
-        let new_gate = handle.detach_reader_();
-        if (new_gate & STATE_MASK) == STATE_EVICTED && (new_gate & READER_MASK) == 0 {
-            pebb.recycle_frame_(handle);
-        } else {
-            pebb.refresh_retain_();
-        }
-    }
+struct ReadDecisionOut_<T, E> {
+    decision_: ReadDecision_<T, E>,
+    recycle_: Option<PageHandle<T>>,
+    retain_dirty_: bool,
 }
 
-fn read_decision_inner_<T, H, A>(
-    pebb: &Pebb<T, H, A>,
-    state: &mut ReaderState_<T>,
+fn read_decision_locked_<T, E>(
+    s: &mut CoreState<T>,
+    slot: NonNull<ReaderSlot_>,
     demand: &Demand<usize>,
-) -> ReadDecision_<T, H::Error>
+    cap: usize,
+    closed: bool,
+) -> ReadDecisionOut_<T, E>
 where
     T: Clone,
-    H: TrHibernator<T>,
-    A: Allocator,
 {
-    let cap = pebb.items_per_page_();
+    let out = |decision_: ReadDecision_<T, E>,
+               recycle_: Option<PageHandle<T>>,
+               retain_dirty_: bool| ReadDecisionOut_ {
+        decision_,
+        recycle_,
+        retain_dirty_,
+    };
     if demand.is_empty() {
-        return ReadDecision_::Error(PebbConsumerError::Drained);
+        return out(
+            ReadDecision_::Error(PebbConsumerError::Drained),
+            None,
+            false,
+        );
     }
     if demand.min().unwrap_or(0) > cap {
-        return ReadDecision_::Error(PebbConsumerError::Unsatisfiable);
+        return out(
+            ReadDecision_::Error(PebbConsumerError::Unsatisfiable),
+            None,
+            false,
+        );
     }
+
+    let mut recycle = Option::None;
+    let mut retain_dirty = false;
+    let slot_ptr = slot.as_ptr();
     loop {
-        // 先把已经离开的页释放，或把游标推进到下一页；这些操作都要求没有
-        // 活着的段借用（调用发生在 read 入口，段已 drop）。
-        if let Option::Some(handle) = state.page_ref_ {
-            let gate = handle.gate_();
+        // SAFETY: 槽位由本核心的 reader 持有，当前调用持有核心锁。
+        let (page, offset, page_header) = unsafe {
+            let p = slot_ptr;
+            ((*p).page_, (*p).offset_, (*p).page_header_)
+        };
+        if let Option::Some(header) = page_header {
+            // SAFETY: 页头由本槽位的 reader 登记钉住。
+            let (gate, written) = unsafe {
+                let h = header.as_ref();
+                (
+                    h.gate_.load(Ordering::Acquire),
+                    h.written_.load(Ordering::Acquire) as usize,
+                )
+            };
             let page_state = gate & STATE_MASK;
-            let written = handle.written_();
-            if state.offset_ >= cap {
-                release_page_ref_(pebb, state);
-                state.page_ = state.page_.wrapping_add(1);
-                state.offset_ = 0;
+            if offset >= cap {
+                if let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                    && (new_gate & STATE_MASK) == STATE_EVICTED
+                    && (new_gate & READER_MASK) == 0
+                {
+                    recycle = Option::Some(handle);
+                }
+                // SAFETY: 槽位由本核心持有；这里只推进 reader 游标，不在页上
+                // 保留任何已失效的读段引用。
+                unsafe {
+                    (*slot_ptr).page_ = page.wrapping_add(1);
+                    (*slot_ptr).offset_ = 0;
+                }
+                retain_dirty = true;
                 continue;
             }
             if page_state == STATE_EVICTED {
-                if state.offset_ >= written {
-                    release_page_ref_(pebb, state);
-                    state.page_ = state.page_.wrapping_add(1);
-                    state.offset_ = 0;
+                if offset >= written {
+                    if let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                        && (new_gate & STATE_MASK) == STATE_EVICTED
+                        && (new_gate & READER_MASK) == 0
+                    {
+                        recycle = Option::Some(handle);
+                    }
+                    // SAFETY: 同上游标推进。
+                    unsafe {
+                        (*slot_ptr).page_ = page.wrapping_add(1);
+                        (*slot_ptr).offset_ = 0;
+                    }
+                    retain_dirty = true;
                     continue;
                 }
-                // 已淘汰但仍保留页帧的页：继续保留 reader 登记，异步冷页
-                // 读取该页；读完后再释放登记并前进。
-                break;
+                // 页已交给 hibernator：先摘掉页引用，再让当前页从冷页路径
+                // 继续读取；游标保留在同一页的当前偏移。
+                if let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                    && (new_gate & STATE_MASK) == STATE_EVICTED
+                    && (new_gate & READER_MASK) == 0
+                {
+                    recycle = Option::Some(handle);
+                }
+                retain_dirty = true;
+                return out(
+                    ReadDecision_::Cold {
+                        page_: page,
+                        offset_: offset,
+                    },
+                    recycle,
+                    retain_dirty,
+                );
             }
-            if matches!(page_state, STATE_SEALED | STATE_EVICTING) && state.offset_ >= written {
-                release_page_ref_(pebb, state);
-                state.page_ = state.page_.wrapping_add(1);
-                state.offset_ = 0;
+            if matches!(page_state, STATE_SEALED | STATE_EVICTING) && offset >= written {
+                if let Option::Some((handle, new_gate)) = s.reader_detach_page_(slot)
+                    && (new_gate & STATE_MASK) == STATE_EVICTED
+                    && (new_gate & READER_MASK) == 0
+                {
+                    recycle = Option::Some(handle);
+                }
+                // SAFETY: 同上游标推进。
+                unsafe {
+                    (*slot_ptr).page_ = page.wrapping_add(1);
+                    (*slot_ptr).offset_ = 0;
+                }
+                retain_dirty = true;
                 continue;
             }
-            break;
-        } else {
-            if state.offset_ >= cap {
-                state.page_ = state.page_.wrapping_add(1);
-                state.offset_ = 0;
-                continue;
+            let avail = written.saturating_sub(offset);
+            if avail > 0 {
+                let min = demand.min().unwrap_or(0);
+                if page_state == STATE_WRITING && avail < min {
+                    return out(ReadDecision_::Wait(ReadWait_::Tail), recycle, retain_dirty);
+                }
+                let max = demand.max().unwrap_or(usize::MAX);
+                let take = core::cmp::min(avail, max);
+                if take == 0 {
+                    return out(
+                        ReadDecision_::Error(PebbConsumerError::Drained),
+                        recycle,
+                        retain_dirty,
+                    );
+                }
+                // SAFETY: 返回读段前登记活跃段，核心在活跃段 Drop 前不会回收该页。
+                unsafe {
+                    (*slot_ptr).active_segments_ += 1;
+                }
+                let handle = s.page_handle_from_header_(header, page);
+                return out(
+                    ReadDecision_::Hot {
+                        handle_: handle,
+                        start_: offset,
+                        take_: take,
+                    },
+                    recycle,
+                    retain_dirty,
+                );
             }
-            break;
+            // WRITING 空尾；SEALED/EVICTING 的空剩余已在上面推进。
+            return out(ReadDecision_::Wait(ReadWait_::Tail), recycle, retain_dirty);
         }
-    }
 
-    if let Option::Some(handle) = state.page_ref_ {
-        let gate = handle.gate_();
-        let page_state = gate & STATE_MASK;
-        if page_state == STATE_EVICTED {
-            // 页已交给 hibernator；保留页登记作为 reader 进度锚点，直到本页
-            // 读完（offset 达到 written）再从冷页路径取下一段。
-            return ReadDecision_::Cold {
-                page_: state.page_,
-                offset_: state.offset_,
-            };
+        if offset >= cap {
+            // SAFETY: 无页引用时只推进 reader 游标。
+            unsafe {
+                (*slot_ptr).page_ = page.wrapping_add(1);
+                (*slot_ptr).offset_ = 0;
+            }
+            retain_dirty = true;
+            continue;
         }
-        let written = handle.written_();
-        let avail = written.saturating_sub(state.offset_);
-        if avail > 0 {
-            let min = demand.min().unwrap_or(0);
-            if page_state == STATE_WRITING && avail < min {
-                return ReadDecision_::Wait(ReadWait_::Tail);
+        let class = s.classify_page_(page);
+        match class {
+            PageClass::Hot(h) => match s.reader_attach_page_(slot, h) {
+                Result::Ok(()) => {
+                    retain_dirty = true;
+                    continue;
+                }
+                Result::Err(AttachError::Full) => {
+                    return out(
+                        ReadDecision_::Error(PebbConsumerError::TooManyReaders { page: h.page_ }),
+                        recycle,
+                        retain_dirty,
+                    );
+                }
+                Result::Err(AttachError::NotHot) => {
+                    continue;
+                }
+            },
+            PageClass::Evicting => {
+                return out(
+                    ReadDecision_::Wait(ReadWait_::Evicting),
+                    recycle,
+                    retain_dirty,
+                );
             }
-            let max = demand.max().unwrap_or(usize::MAX);
-            let take = core::cmp::min(avail, max);
-            if take == 0 {
-                return ReadDecision_::Error(PebbConsumerError::Drained);
+            PageClass::Cold => {
+                return out(
+                    ReadDecision_::Cold {
+                        page_: page,
+                        offset_: offset,
+                    },
+                    recycle,
+                    retain_dirty,
+                );
             }
-            return ReadDecision_::Hot {
-                handle_: handle,
-                start_: state.offset_,
-                take_: take,
-            };
-        }
-        if page_state == STATE_WRITING {
-            return ReadDecision_::Wait(ReadWait_::Tail);
-        }
-        // SEALED / EVICTING 的空剩余在上面已经推进过；走到这里只能说明
-        // 状态在读取期间又变化了，交给调用方重试。
-        return ReadDecision_::Wait(ReadWait_::Tail);
-    }
-
-    let class = pebb.with_core_(|s| s.classify_page_(state.page_));
-    match class {
-        PageClass::Hot(h) => match h.try_attach_reader_() {
-            Result::Ok(()) => {
-                state.page_ref_ = Option::Some(h);
-                pebb.refresh_retain_();
-                read_decision_inner_(pebb, state, demand)
-            }
-            Result::Err(AttachError::Full) => {
-                ReadDecision_::Error(PebbConsumerError::TooManyReaders { page: h.page_ })
-            }
-            Result::Err(AttachError::NotHot) => {
-                // 状态在 classify 与 attach 之间迁移了，重新分类。
-                read_decision_inner_(pebb, state, demand)
-            }
-        },
-        PageClass::Evicting => ReadDecision_::Wait(ReadWait_::Evicting),
-        PageClass::Cold => ReadDecision_::Cold {
-            page_: state.page_,
-            offset_: state.offset_,
-        },
-        PageClass::Future => {
-            if pebb.is_producer_closed_() {
-                ReadDecision_::Error(PebbConsumerError::Closing)
-            } else {
-                ReadDecision_::Wait(ReadWait_::Future)
+            PageClass::Future => {
+                if closed {
+                    return out(
+                        ReadDecision_::Error(PebbConsumerError::Closing),
+                        recycle,
+                        retain_dirty,
+                    );
+                }
+                return out(
+                    ReadDecision_::Wait(ReadWait_::Future),
+                    recycle,
+                    retain_dirty,
+                );
             }
         }
     }
@@ -412,7 +618,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
     K: TrCancellationToken,
 {
     loop {
@@ -479,12 +685,13 @@ where
                     ReadWait_::Evicting => pebb.read_evict_waits_(),
                     ReadWait_::Future => pebb.read_future_waits_(),
                 };
+                let (page, offset) = reader.slot_cursor_();
                 let key = match reason {
                     ReadWait_::Tail => {
                         let min = demand.min().unwrap_or(0).max(1) as u64;
-                        (reader.state_.offset_ as u64).saturating_add(min)
+                        (offset as u64).saturating_add(min)
                     }
-                    ReadWait_::Evicting | ReadWait_::Future => reader.state_.page_,
+                    ReadWait_::Evicting | ReadWait_::Future => page,
                 };
                 let cancelled = ParkAsync::new_(pebb.read_epoch_ref_(), waits, epoch, key)
                     .may_cancel_with(cancel.child_token())
@@ -505,12 +712,13 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     /// 返回从当前 reader 游标到已生产末尾的逻辑剩余元素数，以及生产端是否关闭。
     fn consumer_state(&self) -> Option<(usize, bool)> {
         let pebb = self.shared_ref_();
-        Option::Some(pebb.consumer_state_snapshot_(self.state_.page_, self.state_.offset_))
+        let (page, offset) = self.slot_cursor_();
+        Option::Some(pebb.consumer_state_snapshot_(page, offset))
     }
 }
 
@@ -519,16 +727,16 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
-    type SegmRef<'f> = PebbSegmRef<'f, S, T, H, A> where Self: 'f;
+    type SegmRef<'f>
+        = PebbSegmRef<'f, S, T, H, A>
+    where
+        Self: 'f;
 
     type Err = PebbConsumerError<H::Error>;
 
-    fn try_read<'f>(
-        &'f mut self,
-        demand: &Demand<usize>,
-    ) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
+    fn try_read<'f>(&'f mut self, demand: &Demand<usize>) -> SomeOf<Self::SegmRef<'f>, Self::Err> {
         self.try_read_(demand)
     }
 }
@@ -538,14 +746,14 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
-    type ReadAsync<'f> = PebbReadAsync<'f, 'f, S, T, H, A> where Self: 'f;
+    type ReadAsync<'f>
+        = PebbReadAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
 
-    fn read_async<'f>(
-        &'f mut self,
-        demand: &'f Demand<usize>,
-    ) -> Self::ReadAsync<'f> {
+    fn read_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::ReadAsync<'f> {
         PebbReadAsync::new(self, demand)
     }
 }

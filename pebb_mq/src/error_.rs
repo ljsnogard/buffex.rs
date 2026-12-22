@@ -44,6 +44,8 @@ pub enum PebbConsumerError<E = Infallible> {
         /// 可以继续读取的下一页页号。
         next_page: PageNo,
     },
+    /// 为读者状态分配控制结构时内存不足。
+    OutOfMemory,
     /// 真实 hibernator 报告的自身错误。
     Hibernator(E),
 }
@@ -63,6 +65,7 @@ impl<E: fmt::Display> fmt::Display for PebbConsumerError<E> {
             Self::Lost { next_page } => {
                 write!(f, "PEBB data before page {next_page} was lost")
             }
+            Self::OutOfMemory => write!(f, "PEBB metadata allocation failed"),
             Self::Hibernator(err) => {
                 write!(f, "PEBB hibernator read error: {err}")
             }
@@ -81,6 +84,7 @@ impl<E: fmt::Debug + fmt::Display> TrTaggedError<ReadErrTag> for PebbConsumerErr
             Self::Unsatisfiable
             | Self::TooManyReaders { .. }
             | Self::Lost { .. }
+            | Self::OutOfMemory
             | Self::Hibernator(_) => ReadErrTag::Unknown,
         }
     }

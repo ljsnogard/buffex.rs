@@ -13,6 +13,7 @@ license.workspace = true
 [dependencies]
 abs_buff = { path = "../abs_buff" }
 atomic_sync = { git = "https://github.com/ljsnogard/abs_sync.rs.git" }
+bumplist_alloc = { git = "https://github.com/ljsnogard/bumplist_alloc.rs.git" }
 
 [dev-dependencies]
 buffex = { path = "../buffex" }

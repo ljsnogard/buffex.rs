@@ -51,7 +51,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     shared_: S,
     _marker_: WriterMarker_<T, H, A>,
@@ -62,7 +62,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     pub(crate) fn new_(shared: S) -> Self {
         PebbWriter {
@@ -271,7 +271,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     fn drop(&mut self) {
         // writer 句柄本身不持有核心状态；它在退出时保留尾页与待淘汰状态，
@@ -305,7 +305,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
     K: TrCancellationToken,
 {
     loop {
@@ -384,7 +384,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
     K: TrCancellationToken,
 {
     loop {
@@ -449,7 +449,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
     K: TrCancellationToken,
 {
     loop {
@@ -512,16 +512,16 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
-    type SegmMut<'f> = PebbSegmMut<'f, S, T, H, A> where Self: 'f;
+    type SegmMut<'f>
+        = PebbSegmMut<'f, S, T, H, A>
+    where
+        Self: 'f;
 
     type Err = PebbProducerError<H::Error>;
 
-    fn try_write<'f>(
-        &'f mut self,
-        demand: &Demand<usize>,
-    ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
+    fn try_write<'f>(&'f mut self, demand: &Demand<usize>) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
         self.try_write_(demand)
     }
 }
@@ -531,14 +531,14 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
-    type WriteAsync<'f> = PebbWriteAsync<'f, 'f, S, T, H, A> where Self: 'f;
+    type WriteAsync<'f>
+        = PebbWriteAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
 
-    fn write_async<'f>(
-        &'f mut self,
-        demand: &'f Demand<usize>,
-    ) -> Self::WriteAsync<'f> {
+    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
         PebbWriteAsync::new(self, demand)
     }
 }
@@ -548,7 +548,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     /// 返回当前无需等待即可继续写入的容量提示，以及是否所有 reader 已关闭。
     fn producer_state(&self) -> Option<(usize, bool)> {
@@ -562,7 +562,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     fn try_flush(&mut self) -> Result<(), Self::Err> {
         if self.pending_evict_().is_some() {
@@ -592,15 +592,21 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
-    type FlushAsync<'f> = PebbFlushAsync<'f, 'f, S, T, H, A> where Self: 'f;
+    type FlushAsync<'f>
+        = PebbFlushAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
 
     fn flush_async(&mut self) -> Self::FlushAsync<'_> {
         PebbFlushAsync::new(self)
     }
 
-    type CloseAsync<'f> = PebbCloseAsync<'f, 'f, S, T, H, A> where Self: 'f;
+    type CloseAsync<'f>
+        = PebbCloseAsync<'f, 'f, S, T, H, A>
+    where
+        Self: 'f;
 
     fn close_async(&mut self) -> Self::CloseAsync<'_> {
         PebbCloseAsync::new(self)

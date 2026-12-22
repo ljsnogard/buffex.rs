@@ -74,7 +74,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     src_: PageSource<'a, T, H::Page>,
     offset_: usize,
@@ -87,7 +87,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     pub(crate) fn new_hot_(slice: &'a [T], reader: &'a mut PebbReader<S, T, H, A>) -> Self {
         PebbSegmRef {
@@ -124,10 +124,14 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     fn drop(&mut self) {
-        self.reader_.commit_read_(self.offset_);
+        if matches!(&self.src_, PageSource::Borrowed(_)) {
+            self.reader_.commit_read_hot_(self.offset_);
+        } else {
+            self.reader_.commit_read_cold_(self.offset_);
+        }
     }
 }
 
@@ -136,7 +140,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     type SlicesIter<'f>
         = core::iter::Filter<core::array::IntoIter<&'f [T], 1>, fn(&&'f [T]) -> bool>
@@ -165,7 +169,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     type Reclaim<'f>
         = SegmReclaim<'f>
@@ -225,7 +229,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     src_: &'a mut [MaybeUninit<T>],
     offset_: usize,
@@ -241,7 +245,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     pub(crate) fn new_(
         src: &'a mut [MaybeUninit<T>],
@@ -267,7 +271,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     fn drop(&mut self) {
         self.writer_.commit_write_(self.page_, self.offset_);
@@ -279,7 +283,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     type SlicesIter<'f>
         = core::iter::Filter<
@@ -311,7 +315,7 @@ where
     S: Borrow<Pebb<T, H, A>>,
     T: Clone,
     H: TrHibernator<T>,
-    A: Allocator,
+    A: Allocator + Send,
 {
     type Reclaim<'f>
         = SegmReclaim<'f>

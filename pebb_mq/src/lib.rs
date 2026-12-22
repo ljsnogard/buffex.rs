@@ -6,9 +6,12 @@
 //!
 //! - 单生产者、多消费者：读者通过 `try_clone` 从已有 reader 派生；
 //! - 固定大小页、页头记录 reader 计数 / 写入计数与页状态；
-//! - 达到水位后按页序淘汰满页，慢 reader 读取冷页时转向 hibernator；
+//! - 达到水位后按页序淘汰满页；淘汰完成后强制摘除空闲慢 reader 的页引用，
+//!   慢 reader 继续从 hibernator 读取；持有页内切片的活跃读段仍会 pin 住页帧
+//!   直到该读段 Drop；
 //! - 页帧通过页头内的指针组成侵入式链表，内部不使用 `Vec`；
-//! - 只向 `A: Allocator` 申请整页内存，不要求 `A: Clone` / `A: Default`；
+//! - 页帧只向 `A: Allocator + Send` 申请整页内存；reader 槽位等控制结构由以
+//!   `A` 为 backing 的 `BumpListAlloc` 分配；不要求 `A: Clone` / `A: Default`；
 //! - hibernator 写端/读端分离，并通过 `PageSpec` 显式传递上游页规格；
 //! - 首版只提供黑洞 hibernator 实现。
 
@@ -23,7 +26,9 @@ mod hib_;
 mod page_;
 mod park_;
 mod reader_;
+mod reader_slot_;
 mod segm_;
+mod shared_alloc_;
 mod state_;
 mod writer_;
 

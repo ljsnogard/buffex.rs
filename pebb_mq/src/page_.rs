@@ -22,6 +22,8 @@ use core::{
     sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
 };
 
+use super::reader_slot_::ReaderSlot_;
+
 /// 逻辑页号：自 PEBB 创建起按 0、1、2…… 单调递增。
 ///
 /// # Examples
@@ -60,6 +62,8 @@ pub(crate) struct PageHeader {
     pub(crate) written_: AtomicU32,
     pub(crate) page_: AtomicU64,
     pub(crate) all_next_: AtomicPtr<PageHeader>,
+    /// 页 reader 反向索引链表的表头（只在核心锁内修改）。
+    pub(crate) readers_head_: AtomicPtr<ReaderSlot_>,
 }
 
 /// 当前状态字是否属于 hot page（`WRITING` / `SEALED`）。
@@ -85,6 +89,7 @@ pub(crate) fn init_new_page_header_(
                 written_: AtomicU32::new(0),
                 page_: AtomicU64::new(page),
                 all_next_: AtomicPtr::new(next.map_or(core::ptr::null_mut(), |n| n.as_ptr())),
+                readers_head_: AtomicPtr::new(core::ptr::null_mut()),
             },
         );
     }
@@ -100,6 +105,12 @@ pub(crate) fn reset_page_header_(header: NonNull<PageHeader>, page: PageNo) {
         h.gate_.store(STATE_WRITING, Ordering::Relaxed);
         h.written_.store(0, Ordering::Relaxed);
         h.page_.store(page, Ordering::Relaxed);
+        debug_assert!(
+            h.readers_head_.load(Ordering::Relaxed).is_null(),
+            "reusing a page frame with registered readers"
+        );
+        h.readers_head_
+            .store(core::ptr::null_mut(), Ordering::Relaxed);
     }
 }
 

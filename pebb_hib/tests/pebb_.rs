@@ -13,8 +13,8 @@ use buffex::x_deps::abs_buff::{
     Demand, TrBuffFlush, TrBuffRead, TrBuffWrite,
     buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
-use pebb_hib::{Hibernator, HibernatorConfig};
 use futures_executor::block_on;
+use pebb_hib::{Hibernator, HibernatorConfig};
 
 type TestPebb_ = Pebb<u8, Hibernator<u8>, Global>;
 type TestWriter_<'a> = PebbWriter<&'a TestPebb_, u8, Hibernator<u8>, Global>;
@@ -192,6 +192,63 @@ async fn pebb_registered_reader_finishes_evicted_page_() {
     let tail = reader.read_async(&demand).await;
     assert!(matches!(
         tail.pick_right(),
+        Some(PebbConsumerError::Closing)
+    ));
+}
+
+/// 测试目标：验证 reader 落后/暂停时大量新页经绕过路径写入 `pebb_hib`，恢复后
+/// 仍能完整重放流数据。
+/// - 手段：PEBB 6 页上限、水位 2；split 后克隆快读者；先写 3000 字节，让快读者
+///   读 1000 字节而慢读者保持不动；继续写到 20000 字节并关闭写端，再分别读完
+///   剩余数据。
+/// - 判断：两个 reader 读到的字节序列都与源数据逐字节一致；最终都能观察到
+///   `Closing`。
+///
+/// Validate that bypassed pages are written through to `pebb_hib` and can be
+/// replayed in full after readers that fell behind resume.
+/// - Means: use a 6-page PEBB with high water 2; split a writer and clone a
+///   fast reader; write 3000 bytes, let only the fast reader consume 1000
+///   bytes, keep writing to 20000 bytes, close the writer, then drain the
+///   remaining stream from both readers.
+/// - Criteria: both readers observe the exact source byte stream and then
+///   `Closing`.
+#[compio::test]
+async fn bypassed_stream_roundtrips_through_pebb_hib_() {
+    let temp = TempFile_::new_("bypass");
+    let hib = Hibernator::<u8>::create(
+        temp.path_(),
+        HibernatorConfig::new(PageSize::Z4KB, 4).expect("valid hibernator config"),
+    )
+    .expect("hibernator creation");
+    let config = PebbConfig::new(PageSize::Z1KB, 6)
+        .expect("valid page count")
+        .with_high_water(2)
+        .expect("valid high water mark");
+    let mut pebb = Pebb::<u8, Hibernator<u8>>::new(config, hib).expect("PEBB creation");
+    let (mut writer, mut slow) = pebb.split().expect("PEBB split");
+    let mut fast = slow.try_clone().expect("clone reader");
+
+    let data: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+    write_all_(&mut writer, &data[..3_000]).await;
+    let fast_prefix = read_exact_(&mut fast, 1_000).await;
+    assert_eq!(fast_prefix, &data[..1_000]);
+    write_all_(&mut writer, &data[3_000..]).await;
+    writer.close_async().await.expect("PEBB close");
+
+    let slow_all = read_exact_(&mut slow, data.len()).await;
+    assert_eq!(slow_all, data);
+    let fast_rest = read_exact_(&mut fast, data.len() - 1_000).await;
+    assert_eq!(fast_rest, &data[1_000..]);
+
+    let demand = Demand::no_more_than(1);
+    let slow_tail = slow.read_async(&demand).await;
+    assert!(matches!(
+        slow_tail.pick_right(),
+        Some(PebbConsumerError::Closing)
+    ));
+    let fast_tail = fast.read_async(&demand).await;
+    assert!(matches!(
+        fast_tail.pick_right(),
         Some(PebbConsumerError::Closing)
     ));
 }

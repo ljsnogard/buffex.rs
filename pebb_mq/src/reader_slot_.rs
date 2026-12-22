@@ -25,6 +25,12 @@ pub(crate) struct ReaderSlot_ {
     pub(crate) all_prev_: Option<NonNull<ReaderSlot_>>,
     /// 全部存活 reader 链表的双向链接。
     pub(crate) all_next_: Option<NonNull<ReaderSlot_>>,
+    /// reader 游标 treap 的左孩子（按 `(page_, 槽位地址)` 排序）。
+    pub(crate) tree_left_: Option<NonNull<ReaderSlot_>>,
+    /// reader 游标 treap 的右孩子。
+    pub(crate) tree_right_: Option<NonNull<ReaderSlot_>>,
+    /// treap 优先级；由槽位地址哈希得到，避免引入随机数状态。
+    pub(crate) tree_priority_: u64,
 }
 
 impl ReaderSlot_ {
@@ -38,8 +44,22 @@ impl ReaderSlot_ {
             page_next_: Option::None,
             all_prev_: Option::None,
             all_next_: Option::None,
+            tree_left_: Option::None,
+            tree_right_: Option::None,
+            tree_priority_: 0,
         }
     }
+}
+
+/// 由 reader 槽位地址计算稳定的 treap 优先级。
+///
+/// 地址在槽位存活期间不变，使用 splitmix64 混合低位地址，避免顺序分配的槽位
+/// 产生使 treap 退化为链表的优先级序列。
+pub(crate) fn reader_priority_(addr: usize) -> u64 {
+    let mut z = (addr as u64).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
 }
 
 /// `PebbReader` 持有的稳定槽位句柄。

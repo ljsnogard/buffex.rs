@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use abs_buff::{
     Demand, TrBuffFlush, TrBuffRead, TrBuffTryFlush, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
     buffer::{TrConsumerState, TrProducerState, TrSegmMut, TrSegmRef, TrSegmView},
+    x_deps::abs_cancel::{CancelledToken, TrMayCancel},
 };
 
 use super::{
@@ -186,41 +187,234 @@ async fn short_write_at_page_tail_() {
 
 dual_runtime_test_!(short_write_at_page_tail_);
 
-/// 验证满页淘汰到黑洞后，慢 reader 得到一次 `Lost`，并把游标推进到仍可
-/// 读的页首。
-/// - 手段：以默认水位（2 页）写满两页再多写 1 字节，迫使第 0 页被黑洞吞掉；
-///   然后用从第 0 页开始的 reader 读取。
-/// - 判断：首次读取返回 `Lost { next_page: 1 }`；随后能读出第 1 页及之后的
-///   有效数据，且与原始输入的后缀一致。
+/// 测试目标：验证 reader 落后时新页走绕过路径，旧 hot 页保留，被绕过的完整页
+/// 从黑洞冷路径读取时报告 `Lost`。
+/// - 手段：4 页上限、水位 2；写满 3 页再多写 1 字节（第 3 页为部分尾页），
+///   让从第 0 页开始的 reader 先读前两页，再读取下一页。
+/// - 判断：前两页内容完整（说明旧 hot 页未因新页到来被淘汰）；之后读取返回
+///   `Lost { next_page: 3 }`；绕过计数至少 2、淘汰计数至少 1、持久化上界为 3；
+///   第 3 页的部分尾页仍可读取。
 ///
-/// Validate that after a full page is evicted to the blackhole, a slow reader
-/// receives one Lost and its cursor advances to the next readable page start.
-/// - Means: fill two pages plus one byte with the default two-page high water
-///   mark, forcing page zero into the blackhole, then read from the reader that
-///   started at page zero.
-/// - Criteria: the first read returns Lost { next_page: 1 }; subsequent reads
-///   return the payload suffix starting at page one.
-async fn lost_after_eviction_() {
+/// Validate that when readers fall behind, new pages are bypassed while older
+/// hot pages are retained, and a bypassed full page reports Lost on the
+/// blackhole cold path.
+/// - Means: with max pages 4 and high water 2, fill three pages plus one byte
+///   (the fourth page is a partial tail), let a reader starting at page zero
+///   read the first two pages, then issue one more read.
+/// - Criteria: the first two pages match exactly; the next read returns
+///   Lost { next_page: 3 }; bypass count is at least 2, eviction count at least
+///   1, persisted-through is 3; the partial tail page remains readable.
+async fn bypass_when_reader_lags_keeps_hot_pages_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = (0..(3 * capacity + 1)).map(|x| (x % 251) as u8).collect();
+    write_all_(&mut writer, &data).await;
+    assert!(reader.debug_bypass_count_() >= 2);
+    assert!(reader.debug_eviction_count_() >= 1);
+    assert_eq!(reader.debug_persisted_through_(), 3);
+
+    let got = read_exact_(&mut reader, 2 * capacity).await;
+    assert_eq!(got, &data[..2 * capacity]);
+
+    let next_demand = Demand::no_more_than(1);
+    let next = reader.read_async(&next_demand).await;
+    match next.pick_right() {
+        Some(PebbConsumerError::Lost { next_page }) => {
+            assert_eq!(next_page, 3);
+        }
+        _ => panic!("bypassed full page should produce Lost"),
+    }
+
+    let tail = read_exact_(&mut reader, 1).await;
+    assert_eq!(tail, &data[3 * capacity..]);
+}
+
+dual_runtime_test_!(bypass_when_reader_lags_keeps_hot_pages_);
+
+/// 测试目标：验证 reader 紧跟尾部时策略选择淘汰已越过的旧页并准入新页，而不是
+/// 盲目绕过。
+/// - 手段：水位 2、上限 4；写满第 0 页和第 1 页开头，让 reader 读到第 1 页后
+///   继续写满第 1 页，再写 1 字节触发第 2 页分配。
+/// - 判断：绕过计数为 0，淘汰计数至少 1，且 reader 能从第 1 页剩余部分读到
+///   第 2 页的数据，说明新页被正常准入。
+///
+/// Validate that a reader close to the tail makes the policy evict an already
+/// passed older page and admit the new page instead of bypassing.
+/// - Means: with high water 2 and max pages 4, write page zero and the start
+///   of page one, let the reader reach page one, fill the rest of page one,
+///   then write one byte to trigger page two allocation.
+/// - Criteria: bypass count is zero, eviction count is at least one, and the
+///   reader reads the rest of page one and the new page two bytes.
+async fn reader_close_to_tail_admits_new_page_() {
     let mut pebb = new_test_pebb_(4, Some(2));
     let capacity = pebb.items_per_page_();
     let (mut writer, mut reader) = pebb.split().expect("first reader");
     let data: Vec<u8> = (0..(2 * capacity + 1)).map(|x| (x % 251) as u8).collect();
-    write_all_(&mut writer, &data).await;
 
-    let first_demand = Demand::no_more_than(1);
-    let first = reader.read_async(&first_demand).await;
-    match first.pick_right() {
-        Some(PebbConsumerError::Lost { next_page }) => {
-            assert_eq!(next_page, 1);
-        }
-        _ => panic!("evicted page should produce Lost"),
-    }
+    write_all_(&mut writer, &data[..capacity + 1]).await;
+    let prefix = read_exact_(&mut reader, capacity + 1).await;
+    assert_eq!(prefix, &data[..capacity + 1]);
 
-    let got = read_exact_(&mut reader, capacity + 1).await;
-    assert_eq!(got, data[capacity..]);
+    write_all_(&mut writer, &data[capacity + 1..]).await;
+    assert_eq!(reader.debug_bypass_count_(), 0);
+    assert!(reader.debug_eviction_count_() >= 1);
+    assert!(reader.debug_bypass_page_().is_none());
+
+    let rest = read_exact_(&mut reader, capacity).await;
+    assert_eq!(rest, &data[capacity + 1..]);
 }
 
-dual_runtime_test_!(lost_after_eviction_);
+dual_runtime_test_!(reader_close_to_tail_admits_new_page_);
+
+/// 测试目标：验证 victim 按 reader 游标分布选择 next-use 最远的页，而不是固定
+/// 淘汰最旧页。
+/// - 手段：水位 5、上限 8；写满 5 页后，让快读者读到第 3 页、慢读者仍在第 0
+///   页；再写 1 字节触发第 5 页分配。按分布第 2 页距离最远（慢读者需它，快
+///   读者已越过），应被淘汰。
+/// - 判断：绕过计数为 0；持久化上界为 3；慢读者读完第 0、1 页后读取第 2 页
+///   返回 `Lost { next_page: 3 }`，证明被淘汰的是第 2 页而非最旧的第 0 页。
+///
+/// Validate that the victim is chosen by the farthest reader-cursor next use,
+/// not simply the oldest page.
+/// - Means: with high water 5 and max pages 8, fill five pages, advance a fast
+///   reader to page three while a slow reader stays on page zero, then write
+///   one byte to trigger allocation of page five. Page two has the farthest
+///   next use under this distribution and should be evicted.
+/// - Criteria: bypass count is zero; persisted-through is 3; after the slow
+///   reader reads pages zero and one, reading page two reports
+///   Lost { next_page: 3 }, proving page two was the victim rather than page
+///   zero.
+async fn victim_selection_uses_reader_cursors_() {
+    let mut pebb = new_test_pebb_(8, Some(5));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, mut slow) = pebb.split().expect("slow reader");
+    let mut fast = slow.try_clone().expect("fast reader");
+    let data: Vec<u8> = (0..(5 * capacity + 1)).map(|x| (x % 251) as u8).collect();
+
+    write_all_(&mut writer, &data[..5 * capacity]).await;
+    let fast_prefix = read_exact_(&mut fast, 3 * capacity + 1).await;
+    assert_eq!(fast_prefix, &data[..3 * capacity + 1]);
+
+    write_all_(&mut writer, &data[5 * capacity..]).await;
+    assert_eq!(slow.debug_bypass_count_(), 0);
+    assert!(slow.debug_eviction_count_() >= 1);
+    assert_eq!(slow.debug_persisted_through_(), 3);
+
+    let hot = read_exact_(&mut slow, 2 * capacity).await;
+    assert_eq!(hot, &data[..2 * capacity]);
+    let next_demand = Demand::no_more_than(1);
+    let next = slow.read_async(&next_demand).await;
+    match next.pick_right() {
+        Some(PebbConsumerError::Lost { next_page }) => assert_eq!(next_page, 3),
+        _ => panic!("page two should have been selected as the victim"),
+    }
+}
+
+dual_runtime_test_!(victim_selection_uses_reader_cursors_);
+
+/// 测试目标：验证所有 reader 关闭时策略回退到淘汰旧页，不会持续绕过新页。
+/// - 手段：水位 2、上限 4；split 后立即 drop reader，再写满 3 页；写端释放后
+///   检查核心计数。
+/// - 判断：绕过计数为 0，淘汰计数至少 1，且没有残留绕过页。
+///
+/// Validate that with all readers closed the policy falls back to evicting old
+/// pages instead of bypassing every new page.
+/// - Means: with high water 2 and max pages 4, drop the reader right after
+///   split, fill three pages, release the writer, and inspect core counters.
+/// - Criteria: bypass count is zero, eviction count is at least one, and no
+///   bypass page remains.
+async fn all_readers_closed_falls_back_to_eviction_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, reader) = pebb.split().expect("first reader");
+    drop(reader);
+    let data: Vec<u8> = (0..(3 * capacity)).map(|x| (x % 251) as u8).collect();
+    write_all_(&mut writer, &data).await;
+    drop(writer);
+    assert_eq!(pebb.bypass_count_(), 0);
+    assert!(pebb.eviction_count_() >= 1);
+    assert!(pebb.bypass_page_no_().is_none());
+}
+
+dual_runtime_test_!(all_readers_closed_falls_back_to_eviction_);
+
+/// 测试目标：验证 reader 暂停时生产者仍能连续绕过写入，不会因页帧不足死锁。
+/// - 手段：水位 2、上限 4；读者停在第 0 页不前进，生产者连续写 16 页。
+/// - 判断：写入全部完成且不需要等待；绕过计数至少为 14，持久化上界为 15；
+///   读者仍能从热路径读完前两页，随后读取第 2 页返回 `Lost { next_page: 15 }`。
+///
+/// Validate that a paused reader does not starve the producer when pages are
+/// streamed through the bypass path.
+/// - Means: with high water 2 and max pages 4, keep a reader parked on page
+///   zero while producing 16 pages.
+/// - Criteria: all writes complete without waiting; bypass count is at least
+///   14 and persisted-through is 15; the reader still reads the two hot pages
+///   and then reports Lost { next_page: 15 } on page two.
+async fn paused_reader_does_not_starve_producer_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let pages = 16usize;
+    let data: Vec<u8> = (0..(pages * capacity)).map(|x| (x % 251) as u8).collect();
+    write_all_(&mut writer, &data).await;
+    assert!(reader.debug_bypass_count_() >= pages as u64 - 2);
+    assert_eq!(reader.debug_persisted_through_(), pages as u64 - 1);
+
+    let hot = read_exact_(&mut reader, 2 * capacity).await;
+    assert_eq!(hot, &data[..2 * capacity]);
+    let next_demand = Demand::no_more_than(1);
+    let next = reader.read_async(&next_demand).await;
+    match next.pick_right() {
+        Some(PebbConsumerError::Lost { next_page }) => {
+            assert_eq!(next_page, pages as u64 - 1);
+        }
+        _ => panic!("bypassed pages should be reported lost by the blackhole"),
+    }
+}
+
+dual_runtime_test_!(paused_reader_does_not_starve_producer_);
+
+/// 测试目标：验证异步写入在开始绕过决策前被取消时不会留下半成品状态。
+/// - 手段：水位 2；写满两页后，用已取消的 `CancelledToken` 发起下一次写，
+///   确认返回 `Cancelled`、绕过计数与持久化上界不变；随后正常重试写 1 字节。
+/// - 判断：取消后没有绕过页、计数为 0；重试后绕过计数变为 1，且 reader 仍能
+///   从 hot 路径读回前两页。
+///
+/// Validate that cancelling an async write before the bypass decision leaves
+/// no partial state.
+/// - Means: with high water 2 and two full pages, issue the next write with an
+///   already cancelled `CancelledToken`; observe `Cancelled` with unchanged
+///   bypass count and persisted-through; retry normally with one byte.
+/// - Criteria: after cancellation there is no bypass page and counters stay
+///   zero; after retry bypass count becomes one and both initial pages remain
+///   readable through the hot path.
+async fn cancelled_write_leaves_bypass_state_untouched_() {
+    let mut pebb = new_test_pebb_(4, Some(2));
+    let capacity = pebb.items_per_page_();
+    let (mut writer, mut reader) = pebb.split().expect("first reader");
+    let data: Vec<u8> = (0..(3 * capacity + 1)).map(|x| (x % 251) as u8).collect();
+    write_all_(&mut writer, &data[..2 * capacity]).await;
+
+    let demand = Demand::no_more_than(1);
+    let cancelled = TrBuffWrite::write_async(&mut writer, &demand)
+        .may_cancel_with(CancelledToken)
+        .await;
+    match cancelled.pick_right() {
+        Some(PebbProducerError::Cancelled) => {}
+        _ => panic!("cancelled write must report Cancelled"),
+    }
+    assert_eq!(reader.debug_bypass_count_(), 0);
+    assert_eq!(reader.debug_persisted_through_(), 0);
+    assert!(reader.debug_bypass_page_().is_none());
+
+    write_all_(&mut writer, &data[2 * capacity..2 * capacity + 1]).await;
+    assert_eq!(reader.debug_bypass_count_(), 1);
+    let hot = read_exact_(&mut reader, 2 * capacity).await;
+    assert_eq!(hot, &data[..2 * capacity]);
+}
+
+dual_runtime_test_!(cancelled_write_leaves_bypass_state_untouched_);
 
 /// 验证强制摘除 reader 页引用后，慢 reader 的页游标仍会压住保留水位。
 /// - 手段：两页水位、四页上限；写满两页再多写 1 字节，使第 0 页淘汰并强制
@@ -381,19 +575,25 @@ async fn forced_eviction_detaches_idle_readers_() {
 dual_runtime_test_!(forced_eviction_detaches_idle_readers_);
 
 /// 验证活跃 `PebbSegmRef` 仍会在持有页内切片时钉住页帧，防止悬垂借用。
-/// - 手段：让 r0 与 r1 分别持有第 0 页和第 1 页的未 Drop 读段；填满第 1 页后
-///   让 writer 需要第 2 页，此时两页都已被淘汰但都被活跃读段钉住。先确认写
+/// - 手段：水位 1、上限 2；r0 持有第 0 页活跃读段，写 1 字节触发第 1 页绕过；
+///   r1 读满第 0 页并读取第 1 页后持有第 1 页活跃读段；填满第 1 页并触发其
+///   淘汰，此时无空闲页帧会回退淘汰第 0 页，两页都被活跃读段钉住。确认写
 ///   future 为 `Pending`，再 drop r0 的读段并让同一 future 完成。
-/// - 判断：首个 poll 为 `Pending`；释放一个活跃读段后 writer 完成并得到写段。
+/// - 判断：首个 poll 为 `Pending`；释放一个活跃读段后 writer 完成并得到写段；
+///   保留水位仍由第 0 页游标压住。
 ///
 /// Validate that a live PebbSegmRef still pins its page frame while the reader
 /// holds a slice into page memory.
-/// - Means: let r0 and r1 hold un-dropped segments for pages zero and one;
-///   after filling page one, make the writer need page two while both evicted
-///   pages are pinned by live segments. First observe the write future Pending,
-///   then drop r0's segment and await the same future.
+/// - Means: with high water 1 and max pages 2, r0 holds an active segment on
+///   page zero; writing one byte redirects to page one via bypass. r1 reads
+///   page zero and then page one and holds an active segment there. Filling
+///   page one triggers its eviction; with no free frame the fallback evicts
+///   page zero as well, so both frames are pinned by live segments. Observe
+///   the write future Pending, then drop r0's segment and await the same
+///   future.
 /// - Criteria: the first poll is Pending; after releasing one live segment the
-///   writer completes and receives a segment.
+///   writer completes and receives a segment; the retain floor is still held
+///   by the page-zero cursor.
 async fn active_segment_pins_frame_until_drop_() {
     let mut pebb = new_test_pebb_(2, Some(1));
     let capacity = pebb.items_per_page_();
@@ -407,25 +607,22 @@ async fn active_segment_pins_frame_until_drop_() {
         .pick_left()
         .expect("r0 should hold an active segment on page zero");
 
-    // 触发第 0 页淘汰；r0 的活跃读段会阻止页帧回收，第 1 页被分配。
+    // reader 仍在第 0 页：新页走绕过路径，第 0 页继续保留为 hot。
     write_all_(&mut writer, &[7u8; 1][..]).await;
 
-    // r1 仍在已淘汰的第 0 页游标；Blackhole 把它推进到第 1 页。
+    // r1 读满第 0 页，再读取第 1 页首字节并持有其活跃读段。
+    let _ = read_exact_(&mut r1, capacity).await;
     let demand = Demand::no_more_than(1);
-    let lost = r1.read_async(&demand).await;
-    match lost.pick_right() {
-        Some(PebbConsumerError::Lost { next_page }) => assert_eq!(next_page, 1),
-        _ => panic!("r1 should skip the evicted page zero"),
-    }
     let seg1 = r1
-        .try_read(&Demand::no_more_than(1))
+        .try_read(&demand)
         .pick_left()
         .expect("r1 should hold an active segment on page one");
 
     let filler = vec![9u8; capacity - 1];
     write_all_(&mut writer, &filler).await;
 
-    // 下一次写需要第 2 页：两页都已 EVICTED 且分别被 seg0/seg1 钉住。
+    // 下一次写需要第 2 页：第 1 页先被淘汰，但没有空闲页帧时第 0 页也回退
+    // 淘汰；两页都已 EVICTED 且分别被 seg0/seg1 钉住。
     let mut write_fut = pin!(writer.write_async(&demand).into_future());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
@@ -440,6 +637,7 @@ async fn active_segment_pins_frame_until_drop_() {
         .expect("writer should resume after an active segment is dropped");
     assert_eq!(segm.least_count(), 1);
     drop(segm);
+    assert_eq!(r0.retain_floor_(), 0);
     drop(seg1);
     drop(r0);
     drop(r1);

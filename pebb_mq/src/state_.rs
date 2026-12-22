@@ -4,6 +4,11 @@
 //! 串成一条侵入式链表。由于页数受 `max_pages` 限制，按页遍历这条链表即可完成
 //! 页号查找、hot page 选择、最近 reader 进度计算与空闲页帧查找。
 //!
+//! reader 游标另外用嵌在 `ReaderSlot_` 中的侵入式 treap 维护有序索引，用于
+//! O(log R) 的 next-use 距离查询与保留水位最小游标查询。高水位时核心按游标
+//! 分布选择淘汰 victim 或把新页标记为绕过暂存页；绕过页写满后立即淘汰，并在
+//! 淘汰前按页号顺序预写更旧的 hot 页，以满足顺序提交型 hibernator。
+//!
 //! 页帧只向 `A` 申请整页大小的内存；reader 槽位等小块控制结构由以 `A` 为
 //! backing 的 `BumpListAlloc` 分配。复用页帧时保留链表链接，只重置页头状态。
 
@@ -30,7 +35,7 @@ use super::{
     },
     park_::WaitQueue,
     reader_::PebbReader,
-    reader_slot_::ReaderSlot_,
+    reader_slot_::{ReaderSlot_, reader_priority_},
     shared_alloc_::SharedAlloc_,
     writer_::PebbWriter,
 };
@@ -118,6 +123,18 @@ where
     pub(crate) high_water_: usize,
     /// 所有存活 reader 槽位的双向链表表头。
     readers_head_: Option<NonNull<ReaderSlot_>>,
+    /// 所有存活 reader 游标的有序索引（侵入式 treap 根）。
+    reader_tree_: Option<NonNull<ReaderSlot_>>,
+    /// 当前绕过/写穿的暂存页；它在写满后立即进入淘汰，不长期占用 hot 配额。
+    pub(crate) bypass_page_: Option<PageHandle<T>>,
+    /// 已按页号顺序写入 hibernator 的连续页上界：`< persisted_through_` 的页
+    /// 都已持久化。用于满足 hibernator 的顺序写约束，并在淘汰已预写页时跳过
+    /// 重复写入。
+    persisted_through_: PageNo,
+    #[cfg(test)]
+    bypass_count_: u64,
+    #[cfg(test)]
+    eviction_count_: u64,
 }
 
 impl<T> CoreState<T>
@@ -136,6 +153,13 @@ where
             max_pages_: config.max_pages_(),
             high_water_: config.high_water_(),
             readers_head_: Option::None,
+            reader_tree_: Option::None,
+            bypass_page_: Option::None,
+            persisted_through_: 0,
+            #[cfg(test)]
+            bypass_count_: 0,
+            #[cfg(test)]
+            eviction_count_: 0,
         }
     }
 
@@ -278,7 +302,232 @@ where
         Option::None
     }
 
-    /// 把 reader 槽位加入全部存活 reader 链表。
+    fn reader_key_(slot: NonNull<ReaderSlot_>) -> (PageNo, usize) {
+        // SAFETY: 槽位在调用方持有核心锁期间有效。
+        unsafe { ((*slot.as_ptr()).page_, slot.as_ptr() as usize) }
+    }
+
+    /// 按 `key` 把 treap 拆成（小于 `key`，大于等于 `key`）两棵子树。
+    fn treap_split_(
+        root: Option<NonNull<ReaderSlot_>>,
+        key: (PageNo, usize),
+    ) -> (Option<NonNull<ReaderSlot_>>, Option<NonNull<ReaderSlot_>>) {
+        let Option::Some(root) = root else {
+            return (Option::None, Option::None);
+        };
+        let root_ptr = root.as_ptr();
+        // SAFETY: `root` 是仍在树中的 reader 槽位，调用方持有核心锁。
+        let root_key = unsafe { ((*root_ptr).page_, root_ptr as usize) };
+        if root_key < key {
+            // SAFETY: 右子树仍由同一 treap 拥有，递归只修改树内指针。
+            let (left, right) = Self::treap_split_(unsafe { (*root_ptr).tree_right_ }, key);
+            // SAFETY: `root_ptr` 有效且没有别名。
+            unsafe {
+                (*root_ptr).tree_right_ = left;
+            }
+            (Option::Some(root), right)
+        } else {
+            // SAFETY: 左子树仍由同一 treap 拥有，递归只修改树内指针。
+            let (left, right) = Self::treap_split_(unsafe { (*root_ptr).tree_left_ }, key);
+            // SAFETY: `root_ptr` 有效且没有别名。
+            unsafe {
+                (*root_ptr).tree_left_ = right;
+            }
+            (left, Option::Some(root))
+        }
+    }
+
+    /// 合并两棵满足左树所有键小于右树所有键的 treap。
+    fn treap_merge_(
+        left: Option<NonNull<ReaderSlot_>>,
+        right: Option<NonNull<ReaderSlot_>>,
+    ) -> Option<NonNull<ReaderSlot_>> {
+        match (left, right) {
+            (Option::None, other) | (other, Option::None) => other,
+            (Option::Some(left), Option::Some(right)) => {
+                let left_ptr = left.as_ptr();
+                let right_ptr = right.as_ptr();
+                // SAFETY: 两个指针都指向树中的 reader 槽位。
+                let (left_priority, right_priority) =
+                    unsafe { ((*left_ptr).tree_priority_, (*right_ptr).tree_priority_) };
+                if left_priority >= right_priority {
+                    // SAFETY: 递归合并的是左树右子树与右树，仍满足 BST 顺序。
+                    let merged =
+                        Self::treap_merge_(unsafe { (*left_ptr).tree_right_ }, Option::Some(right));
+                    // SAFETY: `left_ptr` 有效且没有别名。
+                    unsafe {
+                        (*left_ptr).tree_right_ = merged;
+                    }
+                    Option::Some(left)
+                } else {
+                    // SAFETY: 递归合并的是左树与右树左子树，仍满足 BST 顺序。
+                    let merged =
+                        Self::treap_merge_(Option::Some(left), unsafe { (*right_ptr).tree_left_ });
+                    // SAFETY: `right_ptr` 有效且没有别名。
+                    unsafe {
+                        (*right_ptr).tree_left_ = merged;
+                    }
+                    Option::Some(right)
+                }
+            }
+        }
+    }
+
+    /// 把 `node` 插入按 `(page_, 地址)` 排序的 treap。
+    fn treap_insert_(
+        root: Option<NonNull<ReaderSlot_>>,
+        node: NonNull<ReaderSlot_>,
+    ) -> Option<NonNull<ReaderSlot_>> {
+        let Option::Some(root) = root else {
+            // SAFETY: 新节点进入空树，先把左右孩子清空。
+            unsafe {
+                let node_ptr = node.as_ptr();
+                (*node_ptr).tree_left_ = Option::None;
+                (*node_ptr).tree_right_ = Option::None;
+            }
+            return Option::Some(node);
+        };
+        let root_ptr = root.as_ptr();
+        let node_ptr = node.as_ptr();
+        // SAFETY: 两个指针都指向有效 reader 槽位。
+        let (root_priority, node_priority, root_key, node_key) = unsafe {
+            (
+                (*root_ptr).tree_priority_,
+                (*node_ptr).tree_priority_,
+                ((*root_ptr).page_, root_ptr as usize),
+                ((*node_ptr).page_, node_ptr as usize),
+            )
+        };
+        if node_priority > root_priority {
+            let (left, right) = Self::treap_split_(Option::Some(root), node_key);
+            // SAFETY: 新节点尚未属于任何树，可以接管拆分出的左右子树。
+            unsafe {
+                (*node_ptr).tree_left_ = left;
+                (*node_ptr).tree_right_ = right;
+            }
+            return Option::Some(node);
+        }
+        if node_key < root_key {
+            // SAFETY: 递归插入左子树，节点仍在同一 treap 中。
+            let child = Self::treap_insert_(unsafe { (*root_ptr).tree_left_ }, node);
+            // SAFETY: `root_ptr` 有效且没有别名。
+            unsafe {
+                (*root_ptr).tree_left_ = child;
+            }
+        } else {
+            // SAFETY: 递归插入右子树，节点仍在同一 treap 中。
+            let child = Self::treap_insert_(unsafe { (*root_ptr).tree_right_ }, node);
+            // SAFETY: `root_ptr` 有效且没有别名。
+            unsafe {
+                (*root_ptr).tree_right_ = child;
+            }
+        }
+        Option::Some(root)
+    }
+
+    /// 从 treap 中删除键为 `key` 的节点（若存在）。
+    fn treap_remove_(
+        root: Option<NonNull<ReaderSlot_>>,
+        key: (PageNo, usize),
+    ) -> Option<NonNull<ReaderSlot_>> {
+        let root = root?;
+        let root_ptr = root.as_ptr();
+        // SAFETY: `root` 是树中的 reader 槽位，调用方持有核心锁。
+        let root_key = unsafe { ((*root_ptr).page_, root_ptr as usize) };
+        if key < root_key {
+            // SAFETY: 递归删除左子树节点。
+            let child = Self::treap_remove_(unsafe { (*root_ptr).tree_left_ }, key);
+            // SAFETY: `root_ptr` 有效且没有别名。
+            unsafe {
+                (*root_ptr).tree_left_ = child;
+            }
+            Option::Some(root)
+        } else if root_key < key {
+            // SAFETY: 递归删除右子树节点。
+            let child = Self::treap_remove_(unsafe { (*root_ptr).tree_right_ }, key);
+            // SAFETY: `root_ptr` 有效且没有别名。
+            unsafe {
+                (*root_ptr).tree_right_ = child;
+            }
+            Option::Some(root)
+        } else {
+            // SAFETY: 命中节点；先取出左右子树并清空自己的链接。
+            unsafe {
+                let left = (*root_ptr).tree_left_.take();
+                let right = (*root_ptr).tree_right_.take();
+                Self::treap_merge_(left, right)
+            }
+        }
+    }
+
+    /// 返回不超过 `page` 的最大 reader 游标页号。
+    fn treap_predecessor_page_(
+        mut root: Option<NonNull<ReaderSlot_>>,
+        page: PageNo,
+    ) -> Option<PageNo> {
+        let mut best = Option::None;
+        while let Option::Some(node) = root {
+            let node_ptr = node.as_ptr();
+            // SAFETY: 节点在 treap 中，调用方持有核心锁。
+            let (node_page, left, right) = unsafe {
+                (
+                    (*node_ptr).page_,
+                    (*node_ptr).tree_left_,
+                    (*node_ptr).tree_right_,
+                )
+            };
+            if node_page <= page {
+                best = Option::Some(node_page);
+                root = right;
+            } else {
+                root = left;
+            }
+        }
+        best
+    }
+
+    /// 返回 treap 中最小的 reader 游标页号。
+    fn treap_min_page_(mut root: Option<NonNull<ReaderSlot_>>) -> Option<PageNo> {
+        let mut best = Option::None;
+        while let Option::Some(node) = root {
+            let node_ptr = node.as_ptr();
+            // SAFETY: 节点在 treap 中，调用方持有核心锁。
+            let (node_page, left) = unsafe { ((*node_ptr).page_, (*node_ptr).tree_left_) };
+            best = Option::Some(node_page);
+            root = left;
+        }
+        best
+    }
+
+    /// 修改 reader 槽位的游标页号，并同步有序索引。
+    pub(crate) fn reader_set_page_(&mut self, slot: NonNull<ReaderSlot_>, page: PageNo) {
+        // SAFETY: 槽位在 reader 存活期间有效，且所有访问都在核心锁内。
+        let old_page = unsafe { (*slot.as_ptr()).page_ };
+        if old_page == page {
+            return;
+        }
+        let key = (old_page, slot.as_ptr() as usize);
+        self.reader_tree_ = Self::treap_remove_(self.reader_tree_, key);
+        // SAFETY: 槽位仍由本核心拥有，更新键并重新插入 treap。
+        unsafe {
+            let slot_ptr = slot.as_ptr();
+            (*slot_ptr).page_ = page;
+            (*slot_ptr).tree_left_ = Option::None;
+            (*slot_ptr).tree_right_ = Option::None;
+        }
+        self.reader_tree_ = Self::treap_insert_(self.reader_tree_, slot);
+    }
+
+    /// 计算页 `page` 的 next-use 距离（以页为单位）。
+    ///
+    /// 返回 `None` 表示没有 reader 位于该页或更旧位置，即没有 reader 会再需要
+    /// 该页（视为无穷远）。
+    pub(crate) fn next_use_distance_(&self, page: PageNo) -> Option<PageNo> {
+        let reader_page = Self::treap_predecessor_page_(self.reader_tree_, page)?;
+        Option::Some(page.saturating_sub(reader_page))
+    }
+
+    /// 把 reader 槽位加入全部存活 reader 链表与游标索引。
     pub(crate) fn reader_add_(&mut self, slot: NonNull<ReaderSlot_>) {
         // SAFETY: `slot` 由 `Pebb` 的元数据 allocator 分配，并在对应 reader
         // 析构前保持有效；所有链表修改都在核心锁内。
@@ -290,11 +539,16 @@ where
                 (*head.as_ptr()).all_prev_ = Option::Some(slot);
             }
             self.readers_head_ = Option::Some(slot);
+            (*s).tree_left_ = Option::None;
+            (*s).tree_right_ = Option::None;
         }
+        self.reader_tree_ = Self::treap_insert_(self.reader_tree_, slot);
     }
 
-    /// 把 reader 槽位从全部存活 reader 链表中移除。
+    /// 把 reader 槽位从全部存活 reader 链表与游标索引中移除。
     pub(crate) fn reader_remove_(&mut self, slot: NonNull<ReaderSlot_>) {
+        let key = Self::reader_key_(slot);
+        self.reader_tree_ = Self::treap_remove_(self.reader_tree_, key);
         // SAFETY: `slot` 必须仍在本链表中；核心锁串行化所有链表修改。
         unsafe {
             let s = slot.as_ptr();
@@ -319,11 +573,11 @@ where
         handle: PageHandle<T>,
     ) -> Result<(), AttachError> {
         handle.try_attach_reader_()?;
+        self.reader_set_page_(slot, handle.page_);
         // SAFETY: `slot` 是本核心拥有的 reader 槽位；页头由成功登记后的 reader
         // 计数钉住；链表修改都在核心锁内。
         unsafe {
             let s = slot.as_ptr();
-            (*s).page_ = handle.page_;
             (*s).page_header_ = Option::Some(handle.header_);
             let header = handle.header_.as_ref();
             let old = header.readers_head_.load(Ordering::Relaxed);
@@ -445,6 +699,12 @@ where
         }
         match handle.try_transition_(STATE_WRITING, STATE_SEALED) {
             Result::Ok(_) => {
+                if self
+                    .bypass_page_
+                    .is_some_and(|bypass| bypass.page_ == handle.page_)
+                {
+                    self.bypass_page_ = Option::None;
+                }
                 self.recompute_retain_floor_();
                 Ok(Option::Some(handle))
             }
@@ -455,11 +715,13 @@ where
         }
     }
 
-    /// 选最旧的完整 `SEALED` 页并开始淘汰（状态切到 `EVICTING`）。
+    /// 按 reader 游标分布选择 next-use 距离最远的完整 `SEALED` 页作为候选
+    /// victim。
     ///
-    /// 只淘汰写满的页：`written_` 必须等于单页容量。
-    pub(crate) fn start_eviction_(&mut self, capacity: usize) -> Option<PageHandle<T>> {
-        let mut best: Option<(PageNo, NonNull<PageHeader>)> = Option::None;
+    /// 没有 reader 会再需要的页（距离为无穷）优先；距离相同时选择较旧页，
+    /// 使结果确定。只考虑写满的页：`written_` 必须等于单页容量。
+    pub(crate) fn eviction_victim_(&self, capacity: usize) -> Option<PageHandle<T>> {
+        let mut best: Option<(PageHandle<T>, Option<PageNo>)> = Option::None;
         let mut cur = self.frames_head_;
         while let Option::Some(header) = cur {
             // SAFETY: `header` 指向本核心仍然存活的页帧。
@@ -472,20 +734,61 @@ where
                     NonNull::new(h.all_next_.load(Ordering::Relaxed)),
                 )
             };
-            if page != FREE_PAGE_
-                && (gate & STATE_MASK) == STATE_SEALED
-                && written == capacity
-                && best.is_none_or(|(old, _)| page < old)
-            {
-                best = Option::Some((page, header));
+            if page != FREE_PAGE_ && (gate & STATE_MASK) == STATE_SEALED && written == capacity {
+                let distance = self.next_use_distance_(page);
+                let replace = match best {
+                    Option::None => true,
+                    Option::Some((best_handle, best_distance)) => match (distance, best_distance) {
+                        (Option::None, Option::None) => page < best_handle.page_,
+                        (Option::None, Option::Some(_)) => true,
+                        (Option::Some(_), Option::None) => false,
+                        (Option::Some(distance), Option::Some(best)) => {
+                            distance > best || (distance == best && page < best_handle.page_)
+                        }
+                    },
+                };
+                if replace {
+                    best = Option::Some((self.page_handle_from_header_(header, page), distance));
+                }
             }
             cur = next;
         }
-        let (page, header) = best?;
-        let handle = self.page_handle_from_header_(header, page);
+        best.map(|(handle, _)| handle)
+    }
+
+    /// 判断新页是否应绕过 hot cache：新页 next-use 比候选 victim 更远时绕过。
+    ///
+    /// 任一方距离不存在（无穷）时保守地回退到淘汰 victim；这样没有 reader 或
+    /// 边界信息不足时不会改变既有行为，也避免策略抖动。
+    pub(crate) fn should_bypass_new_page_(&self, victim: PageHandle<T>) -> bool {
+        let new_distance = self.next_use_distance_(self.next_page_);
+        let victim_distance = self.next_use_distance_(victim.page_);
+        match (new_distance, victim_distance) {
+            (Option::Some(new), Option::Some(victim)) => new > victim,
+            _ => false,
+        }
+    }
+
+    /// 把指定的完整 `SEALED` 页切到 `EVICTING` 并设为当前淘汰页。
+    pub(crate) fn begin_eviction_(
+        &mut self,
+        handle: PageHandle<T>,
+        capacity: usize,
+    ) -> Option<PageHandle<T>> {
+        debug_assert!(
+            handle.written_() == capacity,
+            "only full sealed pages may be evicted"
+        );
         match handle.try_transition_(STATE_SEALED, STATE_EVICTING) {
             Result::Ok(_) => {
+                self.note_eviction_();
                 self.hot_count_ = self.hot_count_.saturating_sub(1);
+                if self
+                    .bypass_page_
+                    .is_some_and(|bypass| bypass.page_ == handle.page_)
+                {
+                    self.bypass_page_ = Option::None;
+                }
                 self.evicting_ = Option::Some(handle);
                 self.recompute_retain_floor_();
                 Option::Some(handle)
@@ -500,19 +803,8 @@ where
     /// 仍能压住保留水位；没有 reader 时退化为最旧的 hot page，再退化为
     /// `next_page_`。
     pub(crate) fn recompute_retain_floor_(&mut self) {
-        let mut min_reader: Option<PageNo> = Option::None;
+        let min_reader = Self::treap_min_page_(self.reader_tree_);
         let mut min_hot: Option<PageNo> = Option::None;
-        let mut slot_cur = self.readers_head_;
-        while let Option::Some(slot) = slot_cur {
-            // SAFETY: 槽位由本核心的 reader 持有，直到该 reader 析构前均有效。
-            unsafe {
-                let s = slot.as_ref();
-                if min_reader.is_none_or(|old| s.page_ < old) {
-                    min_reader = Option::Some(s.page_);
-                }
-                slot_cur = s.all_next_;
-            }
-        }
         let mut cur = self.frames_head_;
         while let Option::Some(header) = cur {
             // SAFETY: `header` 指向本核心仍然存活的页帧。
@@ -530,6 +822,43 @@ where
             cur = next;
         }
         self.retain_floor_ = min_reader.or(min_hot).unwrap_or(self.next_page_);
+    }
+
+    pub(crate) fn persisted_through_(&self) -> PageNo {
+        self.persisted_through_
+    }
+
+    pub(crate) fn note_bypass_(&mut self) {
+        #[cfg(test)]
+        {
+            self.bypass_count_ = self.bypass_count_.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn note_eviction_(&mut self) {
+        #[cfg(test)]
+        {
+            self.eviction_count_ = self.eviction_count_.saturating_add(1);
+        }
+    }
+
+    /// 记录页 `page` 已成功写入 hibernator，推进连续持久化上界。
+    pub(crate) fn mark_persisted_(&mut self, page: PageNo) {
+        debug_assert_eq!(
+            page, self.persisted_through_,
+            "hibernator requires pages to be persisted in order"
+        );
+        self.persisted_through_ = page.saturating_add(1);
+    }
+
+    /// 取出待按序预写的 hot 页句柄；页必须仍是完整的 `SEALED` 页。
+    pub(crate) fn persist_handle_(&self, page: PageNo, capacity: usize) -> Option<PageHandle<T>> {
+        let handle = self.find_page_handle_(page)?;
+        if handle.state_() == STATE_SEALED && handle.written_() == capacity {
+            Option::Some(handle)
+        } else {
+            Option::None
+        }
     }
 }
 
@@ -788,7 +1117,9 @@ where
     pub(crate) fn init_reader_slot_(&self, slot: NonNull<ReaderSlot_>) {
         // SAFETY: `slot` 是 `alloc_reader_slot_` 返回的未初始化内存，布局匹配。
         unsafe {
-            slot.as_ptr().write(ReaderSlot_::new_());
+            let slot_ptr = slot.as_ptr();
+            slot_ptr.write(ReaderSlot_::new_());
+            (*slot_ptr).tree_priority_ = reader_priority_(slot_ptr as usize);
         }
     }
 
@@ -832,6 +1163,25 @@ where
     #[cfg(test)]
     pub(crate) fn retain_floor_(&self) -> PageNo {
         self.with_core_(|s| s.retain_floor_)
+    }
+
+    pub(crate) fn persisted_through_(&self) -> PageNo {
+        self.with_core_(|s| s.persisted_through_())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bypass_page_no_(&self) -> Option<PageNo> {
+        self.with_core_(|s| s.bypass_page_.map(|handle| handle.page_))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bypass_count_(&self) -> u64 {
+        self.with_core_(|s| s.bypass_count_)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eviction_count_(&self) -> u64 {
+        self.with_core_(|s| s.eviction_count_)
     }
 
     pub(crate) fn read_tail_waits_(&self) -> &WaitQueue {

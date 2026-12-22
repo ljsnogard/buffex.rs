@@ -21,8 +21,7 @@ use anylr::SomeOf;
 use gen_mcf2::gen_may_cancel_future;
 
 use pebb_mq::{
-    PageNo, PageSpec, PebbConsumerError,
-    TrHibernator, TrHibernatorRead, TrHibernatorWrite,
+    PageNo, PageSpec, PebbConsumerError, TrHibernator, TrHibernatorRead, TrHibernatorWrite,
 };
 
 use buffex::x_deps::{abs_buff, abs_cancel, anylr, gen_mcf2};
@@ -34,8 +33,8 @@ use crate::{
     page_::HibernatorPage,
     scheduler_::{WorkerArgs_, cleanup_pages_, worker_main_},
     state_::{
-        InitSignal_, Inner_, ReadNode_, SendPtr_, SharedAccess_, SharedPage_, PagePtr_,
-        WriteNode_, enqueue_read_, enqueue_write_, frame_layout_for_, lock_shared_, notify_worker_,
+        InitSignal_, Inner_, PagePtr_, ReadNode_, SendPtr_, SharedAccess_, SharedPage_, WriteNode_,
+        enqueue_read_, enqueue_write_, frame_layout_for_, lock_shared_, notify_worker_,
         set_upstream_layout_,
     },
 };

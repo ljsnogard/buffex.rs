@@ -9,8 +9,7 @@ use std::{
 };
 
 use pebb_mq::{
-    PageSize, PageSpec, Pebb, PebbConsumerError, TrHibernator, TrHibernatorRead,
-    TrHibernatorWrite,
+    PageSize, PageSpec, Pebb, PebbConsumerError, TrHibernator, TrHibernatorRead, TrHibernatorWrite,
 };
 
 use buffex::x_deps::{
@@ -34,10 +33,8 @@ struct TempFile_ {
 impl TempFile_ {
     fn new_(tag: &str) -> Self {
         let id = NEXT_ID_.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "pebb_hib_{tag}_{}_{id}.bin",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("pebb_hib_{tag}_{}_{id}.bin", std::process::id()));
         TempFile_ { path_: path }
     }
 

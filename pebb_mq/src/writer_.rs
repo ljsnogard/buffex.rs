@@ -26,8 +26,9 @@ type WriterMarker_<T, H, A> = PhantomData<fn() -> (T, H, A)>;
 
 /// PEBB 写端。
 ///
-/// writer 的 `write_async` 会在需要时推进淘汰（把满页写入 hibernator），
-/// 并在页帧不足时挂起等待；同步 `try_write` 不驱动异步淘汰，必要时返回
+/// writer 的 `write_async` 会在需要时推进淘汰（把满页写入 hibernator），或根据
+/// reader 游标分布把新页直接写穿（绕过），并在页帧不足时挂起等待；同步
+/// `try_write` 不驱动异步淘汰或绕过分配，必要时返回
 /// [`PebbProducerError::Stuffed`]。
 ///
 /// # Examples
@@ -107,6 +108,7 @@ where
         let mut tail_changed = false;
         let mut future_changed = false;
         let mut future_next_page = 0u64;
+        let mut bypass_new = false;
 
         let step = pebb.with_core_(|s| {
             if pebb.is_producer_closed_() {
@@ -116,6 +118,7 @@ where
                 return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
             }
 
+            let mut sealed_bypass: Option<PageHandle<T>> = Option::None;
             if let Option::Some(tail) = s.tail_ {
                 if tail.state_() == STATE_WRITING && tail.written_() >= cap {
                     match tail.try_transition_(STATE_WRITING, STATE_SEALED) {
@@ -123,6 +126,11 @@ where
                             s.tail_ = Option::None;
                             retain_changed = true;
                             tail_changed = true;
+                            if s.bypass_page_
+                                .is_some_and(|bypass| bypass.page_ == tail.page_)
+                            {
+                                sealed_bypass = Option::Some(tail);
+                            }
                         }
                         Result::Err(_) => {
                             return WriteStep_::Done(WriteDecision_::Wait);
@@ -131,6 +139,14 @@ where
                 } else if tail.state_() != STATE_WRITING {
                     s.tail_ = Option::None;
                 }
+            }
+            if let Option::Some(bypass) = sealed_bypass {
+                // 绕过页写满后立即交给 hibernator，不长期占用 hot 配额。
+                if let Option::Some(handle) = s.begin_eviction_(bypass, cap) {
+                    retain_changed = true;
+                    return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
+                }
+                return WriteStep_::Done(WriteDecision_::Wait);
             }
 
             if let Option::Some(tail) = s.tail_ {
@@ -152,9 +168,13 @@ where
 
             if s.hot_len_() >= s.high_water_ {
                 if allow_start_evict {
-                    if let Option::Some(handle) = s.start_eviction_(cap) {
-                        retain_changed = true;
-                        return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
+                    if let Option::Some(victim) = s.eviction_victim_(cap) {
+                        if s.should_bypass_new_page_(victim) && s.available_frame_slots_() > 0 {
+                            bypass_new = true;
+                        } else if let Option::Some(handle) = s.begin_eviction_(victim, cap) {
+                            retain_changed = true;
+                            return WriteStep_::Done(WriteDecision_::DriveEviction(handle));
+                        }
                     }
                 } else {
                     return WriteStep_::Done(WriteDecision_::Wait);
@@ -163,6 +183,10 @@ where
 
             let page = s.next_page_;
             if let Option::Some(handle) = s.take_free_frame_(page) {
+                if bypass_new {
+                    s.bypass_page_ = Option::Some(handle);
+                    s.note_bypass_();
+                }
                 retain_changed = true;
                 tail_changed = true;
                 future_changed = true;
@@ -179,7 +203,10 @@ where
             }
 
             if s.reserve_new_frame_() {
-                return WriteStep_::NeedPage { page_: page };
+                return WriteStep_::NeedPage {
+                    page_: page,
+                    bypass_: bypass_new,
+                };
             }
 
             WriteStep_::Done(WriteDecision_::Wait)
@@ -198,7 +225,10 @@ where
                 }
                 decision
             }
-            WriteStep_::NeedPage { page_: page } => {
+            WriteStep_::NeedPage {
+                page_: page,
+                bypass_: bypass,
+            } => {
                 let header = match pebb.alloc_page_() {
                     Result::Ok(header) => header,
                     Result::Err(()) => {
@@ -217,6 +247,10 @@ where
                 };
                 let decision = pebb.with_core_(|s| {
                     let handle = s.install_new_frame_(page, header);
+                    if bypass {
+                        s.bypass_page_ = Option::Some(handle);
+                        s.note_bypass_();
+                    }
                     let take = core::cmp::min(cap, max);
                     if take == 0 {
                         return WriteDecision_::Error(PebbProducerError::Stuffed);
@@ -281,7 +315,7 @@ where
 
 enum WriteStep_<T, E> {
     Done(WriteDecision_<T, E>),
-    NeedPage { page_: PageNo },
+    NeedPage { page_: PageNo, bypass_: bool },
 }
 
 enum WriteDecision_<T, E> {
@@ -293,6 +327,110 @@ enum WriteDecision_<T, E> {
     DriveEviction(PageHandle<T>),
     Wait,
     Error(PebbProducerError<E>),
+}
+
+/// 推进当前待淘汰页：先按页号顺序预写更旧的 hot 页，再写目标页并完成淘汰。
+///
+/// hibernator 当前要求页号连续提交；绕过页可能比仍留在 hot cache 的旧页更
+/// 早进入淘汰，因此这里在真正写目标页前，把 `persisted_through_` 到目标页
+/// 之间的完整 `SEALED` 页按序写入但保持其 hot 状态。取消或失败时持久化上界
+/// 不越过未完成页，后续重试仍从同一页开始。
+async fn drive_eviction_async<S, T, H, A, K>(
+    writer: &mut PebbWriter<S, T, H, A>,
+    handle: PageHandle<T>,
+    cancel: &K,
+) -> Result<(), PebbProducerError<H::Error>>
+where
+    S: Borrow<Pebb<T, H, A>>,
+    T: Clone,
+    H: TrHibernator<T>,
+    A: Allocator + Send,
+    K: TrCancellationToken,
+{
+    let cap = writer.shared_ref_().items_per_page_();
+    loop {
+        if cancel.is_cancelled() {
+            return Result::Err(PebbProducerError::Cancelled);
+        }
+        let next_page = writer.shared_ref_().persisted_through_();
+        if next_page >= handle.page_ {
+            break;
+        }
+        let Some(page_handle) = writer
+            .shared_ref_()
+            .with_core_(|s| s.persist_handle_(next_page, cap))
+        else {
+            debug_assert!(
+                false,
+                "missing sealed hot page {next_page} while persisting before {}",
+                handle.page_
+            );
+            return Result::Err(PebbProducerError::Stuffed);
+        };
+        // SAFETY: 完整 SEALED 页内容不可变，且仍由页帧持有；写端唯一。
+        let data = unsafe { slice::from_raw_parts(page_handle.data_.as_ptr(), cap) };
+        let out = {
+            let pebb = writer.shared_ref_();
+            // SAFETY: `PebbWriter` 是唯一写者句柄，当前调用持有 `&mut self`。
+            let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+            hib.write_page_async(page_handle.page_, data)
+                .may_cancel_with(cancel.child_token())
+                .await
+        };
+        match out {
+            Result::Ok(()) => {
+                writer
+                    .shared_ref_()
+                    .with_core_(|s| s.mark_persisted_(page_handle.page_));
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+            }
+            Result::Err(err) => {
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+                return Result::Err(PebbProducerError::Hibernator(err));
+            }
+        }
+    }
+
+    if handle.page_ >= writer.shared_ref_().persisted_through_() {
+        // SAFETY: EVICTING 页已写满且内容不可变；该页由 producer 的淘汰
+        // 状态钉住，直到写入成功后才可能进入回收流程。
+        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
+        let out = {
+            let pebb = writer.shared_ref_();
+            // SAFETY: `PebbWriter` 是唯一写者句柄，当前调用持有 `&mut self`。
+            let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
+            hib.write_page_async(handle.page_, data)
+                .may_cancel_with(cancel.child_token())
+                .await
+        };
+        match out {
+            Result::Ok(()) => {
+                writer
+                    .shared_ref_()
+                    .with_core_(|s| s.mark_persisted_(handle.page_));
+                writer.shared_ref_().finish_eviction_(handle);
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+            }
+            Result::Err(err) => {
+                if cancel.is_cancelled() {
+                    return Result::Err(PebbProducerError::Cancelled);
+                }
+                return Result::Err(PebbProducerError::Hibernator(err));
+            }
+        }
+    } else {
+        writer.shared_ref_().finish_eviction_(handle);
+        if cancel.is_cancelled() {
+            return Result::Err(PebbProducerError::Cancelled);
+        }
+    }
+    Result::Ok(())
 }
 
 #[gen_may_cancel_future(PebbWrite, pub, new(pub(super)))]
@@ -314,7 +452,6 @@ where
         }
         let pebb = writer.shared_ref_();
         let epoch = pebb.write_epoch_();
-        let cap = pebb.items_per_page_();
         match writer.write_decision_(demand, true) {
             WriteDecision_::Hot {
                 handle_,
@@ -329,31 +466,8 @@ where
                 return SomeOf::new_left(PebbSegmMut::new_(slice, handle_, writer));
             }
             WriteDecision_::DriveEviction(handle) => {
-                // SAFETY: EVICTING 页已写满且内容不可变；该页由 producer
-                // 的淘汰状态钉住，直到写入成功后才可能进入回收流程。
-                let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
-                let out = {
-                    let pebb = writer.shared_ref_();
-                    // SAFETY: `PebbWriter` 是唯一写者句柄，当前方法持有
-                    // `&mut self`，没有其它路径访问 hibernator 写端。
-                    let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
-                    hib.write_page_async(handle.page_, data)
-                        .may_cancel_with(cancel.child_token())
-                        .await
-                };
-                match out {
-                    Result::Ok(()) => {
-                        writer.shared_ref_().finish_eviction_(handle);
-                        if cancel.is_cancelled() {
-                            return SomeOf::new_right(PebbProducerError::Cancelled);
-                        }
-                    }
-                    Result::Err(err) => {
-                        if cancel.is_cancelled() {
-                            return SomeOf::new_right(PebbProducerError::Cancelled);
-                        }
-                        return SomeOf::new_right(PebbProducerError::Hibernator(err));
-                    }
+                if let Result::Err(err) = drive_eviction_async(writer, handle, &cancel).await {
+                    return SomeOf::new_right(err);
                 }
             }
             WriteDecision_::Wait => {
@@ -394,30 +508,7 @@ where
         let Some(handle) = writer.pending_evict_() else {
             break;
         };
-        let cap = writer.shared_ref_().items_per_page_();
-        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
-        let out = {
-            let pebb = writer.shared_ref_();
-            // SAFETY: 同 `pebb_write_async`，写端由唯一 writer 句柄独占。
-            let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
-            hib.write_page_async(handle.page_, data)
-                .may_cancel_with(cancel.child_token())
-                .await
-        };
-        match out {
-            Result::Ok(()) => {
-                writer.shared_ref_().finish_eviction_(handle);
-                if cancel.is_cancelled() {
-                    return Result::Err(PebbProducerError::Cancelled);
-                }
-            }
-            Result::Err(err) => {
-                if cancel.is_cancelled() {
-                    return Result::Err(PebbProducerError::Cancelled);
-                }
-                return Result::Err(PebbProducerError::Hibernator(err));
-            }
-        }
+        drive_eviction_async(writer, handle, &cancel).await?;
     }
     let out = {
         let pebb = writer.shared_ref_();
@@ -459,30 +550,7 @@ where
         let Some(handle) = writer.pending_evict_() else {
             break;
         };
-        let cap = writer.shared_ref_().items_per_page_();
-        let data = unsafe { slice::from_raw_parts(handle.data_.as_ptr(), cap) };
-        let out = {
-            let pebb = writer.shared_ref_();
-            // SAFETY: 同 `pebb_write_async`，写端由唯一 writer 句柄独占。
-            let hib = unsafe { &mut *pebb.hib_writer_ptr_() };
-            hib.write_page_async(handle.page_, data)
-                .may_cancel_with(cancel.child_token())
-                .await
-        };
-        match out {
-            Result::Ok(()) => {
-                writer.shared_ref_().finish_eviction_(handle);
-                if cancel.is_cancelled() {
-                    return Result::Err(PebbProducerError::Cancelled);
-                }
-            }
-            Result::Err(err) => {
-                if cancel.is_cancelled() {
-                    return Result::Err(PebbProducerError::Cancelled);
-                }
-                return Result::Err(PebbProducerError::Hibernator(err));
-            }
-        }
+        drive_eviction_async(writer, handle, &cancel).await?;
     }
     let out = {
         let pebb = writer.shared_ref_();

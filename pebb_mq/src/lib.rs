@@ -6,9 +6,13 @@
 //!
 //! - 单生产者、多消费者：读者通过 `try_clone` 从已有 reader 派生；
 //! - 固定大小页、页头记录 reader 计数 / 写入计数与页状态；
-//! - 达到水位后按页序淘汰满页；淘汰完成后强制摘除空闲慢 reader 的页引用，
-//!   慢 reader 继续从 hibernator 读取；持有页内切片的活跃读段仍会 pin 住页帧
-//!   直到该读段 Drop；
+//! - 达到水位时基于 reader 游标分布计算 next-use 距离，按
+//!   Cursor-Aware Belady-with-bypass 选择淘汰 next-use 最远的满页，或把新页
+//!   直接写穿到 hibernator（绕过）；没有 reader 或信息不足时回退到淘汰最旧
+//!   完整页；淘汰完成后强制摘除空闲慢 reader 的页引用，慢 reader 继续从
+//!   hibernator 读取；持有页内切片的活跃读段仍会 pin 住页帧直到该读段 Drop；
+//! - hibernator 的写入保持页号升序：淘汰页前会把更旧但仍在 hot 的未持久化页
+//!   按序预写并保留其 hot 可读性；
 //! - 页帧通过页头内的指针组成侵入式链表，内部不使用 `Vec`；
 //! - 页帧只向 `A: Allocator + Send` 申请整页内存；reader 槽位等控制结构由以
 //!   `A` 为 backing 的 `BumpListAlloc` 分配；不要求 `A: Clone` / `A: Default`；

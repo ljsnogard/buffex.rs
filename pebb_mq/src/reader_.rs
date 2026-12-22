@@ -218,6 +218,26 @@ where
         self.shared_ref_().retain_floor_()
     }
 
+    #[cfg(test)]
+    pub(crate) fn debug_bypass_page_(&self) -> Option<PageNo> {
+        self.shared_ref_().bypass_page_no_()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_bypass_count_(&self) -> u64 {
+        self.shared_ref_().bypass_count_()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_eviction_count_(&self) -> u64 {
+        self.shared_ref_().eviction_count_()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn debug_persisted_through_(&self) -> PageNo {
+        self.shared_ref_().persisted_through_()
+    }
+
     pub(crate) fn commit_read_cold_(&mut self, amount: usize) {
         let pebb = self.shared_ref_();
         let cap = pebb.items_per_page_();
@@ -274,10 +294,9 @@ where
             }
             // SAFETY: 槽位由本 reader 持有；核心锁串行化访问。
             unsafe {
-                let p = slot.as_ptr();
-                (*p).page_ = next_page;
-                (*p).offset_ = 0;
+                (*slot.as_ptr()).offset_ = 0;
             }
+            s.reader_set_page_(slot, next_page);
             s.recompute_retain_floor_();
         });
         if let Option::Some(handle) = recycle {
@@ -457,7 +476,7 @@ where
                 // SAFETY: 槽位由本核心持有；这里只推进 reader 游标，不在页上
                 // 保留任何已失效的读段引用。
                 unsafe {
-                    (*slot_ptr).page_ = page.wrapping_add(1);
+                    s.reader_set_page_(slot, page.wrapping_add(1));
                     (*slot_ptr).offset_ = 0;
                 }
                 retain_dirty = true;
@@ -473,7 +492,7 @@ where
                     }
                     // SAFETY: 同上游标推进。
                     unsafe {
-                        (*slot_ptr).page_ = page.wrapping_add(1);
+                        s.reader_set_page_(slot, page.wrapping_add(1));
                         (*slot_ptr).offset_ = 0;
                     }
                     retain_dirty = true;
@@ -506,7 +525,7 @@ where
                 }
                 // SAFETY: 同上游标推进。
                 unsafe {
-                    (*slot_ptr).page_ = page.wrapping_add(1);
+                    s.reader_set_page_(slot, page.wrapping_add(1));
                     (*slot_ptr).offset_ = 0;
                 }
                 retain_dirty = true;
@@ -549,7 +568,7 @@ where
         if offset >= cap {
             // SAFETY: 无页引用时只推进 reader 游标。
             unsafe {
-                (*slot_ptr).page_ = page.wrapping_add(1);
+                s.reader_set_page_(slot, page.wrapping_add(1));
                 (*slot_ptr).offset_ = 0;
             }
             retain_dirty = true;

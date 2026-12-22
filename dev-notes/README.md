@@ -32,8 +32,9 @@
   错误类型、取消返回值与 `TrConsumerState` 缺失时的语义待定稿。
 - [#3](https://github.com/ljsnogard/buffex.rs/issues/3)
   `pebb: 首版实现设计评审（hibernator 拆分 / allocator 移锁 / reader 关闭状态 / WaitQueue）`
-  — **OPEN / 已实现，待评审**。`feat/pebb` 完成 hibernator 写端/读端拆分、`PageSpec`
-  显式化、allocator 移出核心锁、`TrProducerState`/`TrConsumerState` 与 reader 关闭状态；
+  — **OPEN / 已实现，待评审**。`feat/pebb` 完成 hibernator 写端/读端拆分、页布局
+  显式化（现为 `PageLayout`）、allocator 移出核心锁、`TrProducerState`/`TrConsumerState`
+  与 reader 关闭状态；
   `feat/pebb-wait-queue` 完成读端按等待原因拆队列、读写独立 epoch、条件过滤与定向唤醒，
   并加入“PEBB 广播 vs 复制到多个 Ring”的访问效率基准；详细决议/结果见 issue 评论。
   等待节点在非正常线程终止下的安全方案与 `retain_pub_` 的发布锁优化仍待定。
@@ -48,6 +49,11 @@
   — **OPEN / 已实现，待评审**。`feat/pebb-mq-bypass` 分支实现基于 reader 游标
   next-use 的准入/绕过与 hibernator 顺序持久化；`buffex_hibernator` 同分支重命名为
   `pebb_hib`。设计、测试与 synthetic 对比结果见 issue 评论。
+- [#6](https://github.com/ljsnogard/buffex.rs/issues/6)
+  `pebb_mq/pebb_hib: 让 TrHibernator 面向字节并显式表达页布局`
+  — **OPEN / 已实现，待评审**。`refactor/pebb-hib-bytes` 移除 `TrHibernator` 的 `T`
+  泛型，以 `PageLayout` + 字节 offset/`Demand` 表达上游页；`Pebb<T>` 统一处理
+  元素与字节换算，并以 `PebbItem` 约束可存储元素类型。结果见 issue 评论。
 
 
 ## 文件命名与写作约定

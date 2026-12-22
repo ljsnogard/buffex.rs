@@ -60,6 +60,12 @@
   — **OPEN / 已实现，待评审**。`feat/pebb-hib-fs` 将 `pebb_hib` 重命名为
   `pebb_hib_fs`；`HibernatorConfig::with_retain_file(bool)` 控制退出时是否保留
   数据文件，默认在最后一个句柄释放、I/O 线程退出后删除文件。
+- [#8](https://github.com/ljsnogard/buffex.rs/issues/8)
+  `TrHibernator 回退 T 泛型并引入 encoder/decoder、变长落盘格式与 buffex_compio_adapt 接入`
+  — **OPEN / 已实现，待评审**。恢复 `TrHibernator<T>`、`Pebb<T>: T: Clone`，增加
+  关联 encoder/decoder（默认 `MemoryEncoder`/`MemoryDecoder`，要求 `PebbItem`），
+  `pebb_hib_fs` 增加等长/变长文件格式与切片索引，并改用 `buffex_compio_adapt`
+  设备级适配器；decoder 把 `T` 写入 hibernator 读缓存页。设计细节与结果见 issue。
 
 
 ## 文件命名与写作约定

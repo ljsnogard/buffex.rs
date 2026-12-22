@@ -7,7 +7,7 @@ members = [
     "buffex",
     "pebb_mq",
     "buffex_compio_adapt",
-    "buffex_hibernator",
+    "pebb_hib",
     "buffex_smol_adapt",
     "buffex_tokio_adapt",
     "buffex_iroh",

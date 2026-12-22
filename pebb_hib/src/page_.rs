@@ -16,7 +16,7 @@ use crate::{frame_::frame_data_offset_, state_::PageView_};
 /// # Examples
 ///
 /// ```
-/// use buffex_hibernator::HibernatorPage;
+/// use pebb_hib::HibernatorPage;
 ///
 /// fn accepts_page<T>(page: HibernatorPage<T>) -> HibernatorPage<T> {
 ///     page

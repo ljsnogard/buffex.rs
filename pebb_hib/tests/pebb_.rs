@@ -13,7 +13,7 @@ use buffex::x_deps::abs_buff::{
     Demand, TrBuffFlush, TrBuffRead, TrBuffWrite,
     buffer::{TrSegmMut, TrSegmRef, TrSegmView},
 };
-use buffex_hibernator::{Hibernator, HibernatorConfig};
+use pebb_hib::{Hibernator, HibernatorConfig};
 use futures_executor::block_on;
 
 type TestPebb_ = Pebb<u8, Hibernator<u8>, Global>;

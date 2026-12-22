@@ -62,10 +62,10 @@ use crate::{
 ///
 /// ```no_run
 /// use pebb_mq::{PageSize, PageSpec, TrHibernator};
-/// use buffex_hibernator::{Hibernator, HibernatorConfig};
+/// use pebb_hib::{Hibernator, HibernatorConfig};
 ///
 /// let hib = Hibernator::<u8>::create(
-///     std::env::temp_dir().join("buffex-hibernator-doc-example"),
+///     std::env::temp_dir().join("pebb-hib-doc-example"),
 ///     HibernatorConfig::new(PageSize::Z4KB, 8).unwrap(),
 /// )
 /// .unwrap();
@@ -94,10 +94,10 @@ where
     ///
     /// ```no_run
     /// use pebb_mq::PageSize;
-    /// use buffex_hibernator::{Hibernator, HibernatorConfig};
+    /// use pebb_hib::{Hibernator, HibernatorConfig};
     ///
     /// let _hib = Hibernator::<u8>::create(
-    ///     std::env::temp_dir().join("buffex-hibernator-create-example"),
+    ///     std::env::temp_dir().join("pebb-hib-create-example"),
     ///     HibernatorConfig::new(PageSize::Z4KB, 8).unwrap(),
     /// )
     /// .unwrap();
@@ -113,7 +113,7 @@ where
 impl<T, A> Hibernator<T, A>
 where
     T: Clone,
-    A: Allocator + Send,
+    A: Allocator + Send + 'static,
 {
     /// 使用指定分配器创建 hibernator。
     ///
@@ -129,10 +129,10 @@ where
     /// ```no_run
     /// extern crate alloc;
     /// use pebb_mq::PageSize;
-    /// use buffex_hibernator::{Hibernator, HibernatorConfig};
+    /// use pebb_hib::{Hibernator, HibernatorConfig};
     ///
     /// let _hib = Hibernator::<u8, std::alloc::Global>::create_in(
-    ///     std::env::temp_dir().join("buffex-hibernator-create-in-example"),
+    ///     std::env::temp_dir().join("pebb-hib-create-in-example"),
     ///     HibernatorConfig::new(PageSize::Z4KB, 8).unwrap(),
     ///     std::alloc::Global,
     /// )
@@ -305,7 +305,10 @@ unsafe fn free_allocated_frames_<A: Allocator>(
     }
 }
 
-impl<T: Clone, A> TrHibernator<T> for Hibernator<T, A> {
+impl<T: Clone, A> TrHibernator<T> for Hibernator<T, A>
+where
+    A: Allocator + Send,
+{
     type Error = HibernatorError;
     type Page = HibernatorPage<T>;
     type Writer = HibernatorWriter<T>;
@@ -340,7 +343,7 @@ impl<T: Clone, A> TrHibernator<T> for Hibernator<T, A> {
 /// # Examples
 ///
 /// ```no_run
-/// use buffex_hibernator::HibernatorWriter;
+/// use pebb_hib::HibernatorWriter;
 ///
 /// fn accepts_writer(_writer: HibernatorWriter<u8>) {}
 /// ```
@@ -358,7 +361,7 @@ pub struct HibernatorWriter<T> {
 /// # Examples
 ///
 /// ```no_run
-/// use buffex_hibernator::HibernatorReader;
+/// use pebb_hib::HibernatorReader;
 ///
 /// fn accepts_reader(_reader: HibernatorReader<u8>) {}
 /// ```

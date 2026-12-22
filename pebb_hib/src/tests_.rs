@@ -35,7 +35,7 @@ impl TempFile_ {
     fn new_(tag: &str) -> Self {
         let id = NEXT_ID_.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "buffex_hibernator_{tag}_{}_{id}.bin",
+            "pebb_hib_{tag}_{}_{id}.bin",
             std::process::id()
         ));
         TempFile_ { path_: path }

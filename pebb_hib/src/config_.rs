@@ -23,7 +23,7 @@ use pebb_mq::PageSize;
 ///
 /// ```
 /// use pebb_mq::PageSize;
-/// use buffex_hibernator::HibernatorConfig;
+/// use pebb_hib::HibernatorConfig;
 ///
 /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 8).unwrap();
 /// assert_eq!(cfg.page_size(), PageSize::Z4KB);
@@ -42,7 +42,7 @@ impl HibernatorConfig {
     ///
     /// ```
     /// use pebb_mq::PageSize;
-    /// use buffex_hibernator::HibernatorConfig;
+    /// use pebb_hib::HibernatorConfig;
     ///
     /// assert!(HibernatorConfig::new(PageSize::Z1KB, 2).is_err());
     /// assert!(HibernatorConfig::new(PageSize::new(1000), 4).is_err());
@@ -74,7 +74,7 @@ impl HibernatorConfig {
     ///
     /// ```
     /// use pebb_mq::PageSize;
-    /// use buffex_hibernator::HibernatorConfig;
+    /// use pebb_hib::HibernatorConfig;
     ///
     /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 4).unwrap();
     /// assert_eq!(cfg.page_size(), PageSize::Z4KB);
@@ -89,7 +89,7 @@ impl HibernatorConfig {
     ///
     /// ```
     /// use pebb_mq::PageSize;
-    /// use buffex_hibernator::HibernatorConfig;
+    /// use pebb_hib::HibernatorConfig;
     ///
     /// let cfg = HibernatorConfig::new(PageSize::Z4KB, 4).unwrap();
     /// assert_eq!(cfg.memory_pages(), 4);
@@ -105,7 +105,7 @@ impl HibernatorConfig {
 ///
 /// ```
 /// use pebb_mq::PageSize;
-/// use buffex_hibernator::HibernatorConfig;
+/// use pebb_hib::HibernatorConfig;
 ///
 /// let err = HibernatorConfig::new(PageSize::Z1KB, 2).unwrap_err();
 /// assert!(err.to_string().contains("at least 3"));

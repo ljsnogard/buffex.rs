@@ -37,6 +37,17 @@
   `feat/pebb-wait-queue` 完成读端按等待原因拆队列、读写独立 epoch、条件过滤与定向唤醒，
   并加入“PEBB 广播 vs 复制到多个 Ring”的访问效率基准；详细决议/结果见 issue 评论。
   等待节点在非正常线程终止下的安全方案与 `retain_pub_` 的发布锁优化仍待定。
+- [#4](https://github.com/ljsnogard/buffex.rs/issues/4)
+  `pebb_mq: 拆分独立 crate，并支持强制淘汰后切换慢读者到 hibernator`
+  — **OPEN / 已实现，待评审**。`feat/pebb-mq` 将 PEBB 独立为 `pebb_mq` crate，移除
+  `buffex::pebb`，引入核心托管 reader 槽位/页反向索引与以 `A` 为 backing 的
+  `BumpListAlloc` 元数据分配器；淘汰完成时强制摘除空闲 reader 的页引用，活跃
+  `PebbSegmRef` 仍 pin 页到 Drop。验证与公共 API 提醒见 issue 评论。
+- [#5](https://github.com/ljsnogard/buffex.rs/issues/5)
+  `pebb_mq: 高水位时淘汰旧页还是绕过新页（缓存准入与多读者调度）`
+  — **OPEN / 待讨论**。把高水位下“淘汰有读者旧页 vs 新页直接交给 hibernator”
+  归为带绕过的缓存替换/准入问题；多 reader 时对应多未来引用、加权/区间缓存
+  模型，分析见 issue。
 
 
 ## 文件命名与写作约定

@@ -577,9 +577,11 @@ where
             return 0;
         };
         let dst = &mut self.buffer_[self.offset_..self.offset_ + count];
-        let dst = dst.as_mut_ptr() as *mut _ as *mut T;
-        let dst = unsafe { slice::from_raw_parts_mut(dst, count) };
-        dst.clone_from_slice(&source[..count]);
+        for (slot, item) in dst.iter_mut().zip(source[..count].iter()) {
+            // 目标区是尚未初始化的空闲槽位；`write` 不会像 `clone_from_slice`
+            // 那样把旧槽位当作已初始化的 `T` 读取或 drop 掉。
+            slot.write(item.clone());
+        }
         self.offset_ += count;
         count
     }
@@ -1466,6 +1468,7 @@ where
 #[cfg(test)]
 mod tests_ {
     use std::{
+        string::String,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -1909,6 +1912,45 @@ mod tests_ {
         drop(segm);
         assert_eq!(read_init(&storage[..5]), vec![1, 2, 3, 4, 5]);
         assert_eq!(consumed, 5);
+    }
+
+    /// 验证 `clone_items_from_buff` 对非 `Copy` 元素只初始化空闲槽位，不把旧槽位
+    /// 当作已初始化的 `T` 读取或 drop。
+    /// - 手段：把三个 `String` 克隆进四个 `MaybeUninit<String>` 槽位，再取出比较。
+    /// - 判断：写入数量、消费计数与三个字符串内容都正确。
+    ///
+    /// Validate that `clone_items_from_buff` only initializes free slots for
+    /// non-`Copy` elements instead of treating stale slots as initialized `T`.
+    /// - Means: clone three `String` values into four `MaybeUninit<String>`
+    ///   slots, then read the initialized prefix back.
+    /// - Criteria: the written count, consumed count, and all three strings
+    ///   match the source.
+    #[test]
+    fn segm_mut_clone_items_from_buff_non_copy() {
+        let mut storage: [MaybeUninit<String>; 4] =
+            [const { MaybeUninit::uninit() }; 4];
+        let mut consumed = 0usize;
+        let mut segm = SegmMut::new(
+            &mut storage[..],
+            SegmReclaim::new(Pin::new(&mut consumed)),
+        );
+        let source = vec![
+            String::from("a"),
+            String::from("bc"),
+            String::from("def"),
+        ];
+        let n = segm.clone_items_from_buff(&source);
+        assert_eq!(n, 3);
+        drop(segm);
+        assert_eq!(consumed, 3);
+        let got: Vec<String> = storage[..3]
+            .iter()
+            .map(|slot| {
+                // SAFETY: `clone_items_from_buff` 已把前三个槽位初始化为 String。
+                unsafe { slot.assume_init_read() }
+            })
+            .collect();
+        assert_eq!(got, source);
     }
 
     //-- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ---- ----

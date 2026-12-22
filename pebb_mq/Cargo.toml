@@ -1,0 +1,30 @@
+[package]
+name = "pebb_mq"
+version = "0.1.0"
+edition = "2024"
+
+authors = ["lino <lino_snsalias@outlook.com>"]
+description = "Paged Evicting Broadcast Buffer (PEBB) message queue."
+repository = "https://github.com/ljsnogard/buffex"
+keywords = ["buffer", "pebb", "mq", "broadcast"]
+categories = ["algorithms", "no-std"]
+license.workspace = true
+
+[dependencies]
+abs_buff = { path = "../abs_buff" }
+atomic_sync = { git = "https://github.com/ljsnogard/abs_sync.rs.git" }
+bumplist_alloc = { git = "https://github.com/ljsnogard/bumplist_alloc.rs.git" }
+
+[dev-dependencies]
+# 综合冒烟测试用 mp_denco 编解码变长元素，并用真实的 pebb_hib_fs 写文件；
+# 这些依赖只在测试构建中启用。
+abs_denco = { path = "../../denco/abs_denco", features = ["driver-buffex"] }
+buffex = { path = "../buffex" }
+compio = { version = "0.19.*", features = ["fs", "macros", "time"] }
+mp_denco = { path = "../../denco/mp_denco" }
+pebb_hib_fs = { path = "../pebb_hib_fs" }
+tokio = { version = "1", features = ["full"] }
+
+[[bench]]
+name = "pebb_broadcast"
+harness = false

@@ -1,0 +1,21 @@
+[package]
+name = "pebb_hib_fs"
+version = "0.1.0"
+edition = "2024"
+
+authors = ["lino <lino_snsalias@outlook.com>"]
+description = "在文件系统上为 PEBB 流数据提供冷页保存和重放的 compio hibernator 实现。"
+repository = "https://github.com/ljsnogard/buffex"
+keywords = ["buffer", "pebb", "hibernator", "io"]
+categories = ["algorithms", "filesystem"]
+license.workspace = true
+
+[dependencies]
+buffex = { path = "../buffex" }
+buffex_compio_adapt = { path = "../buffex_compio_adapt" }
+pebb_mq = { path = "../pebb_mq" }
+compio = { version = "0.19.*", features = ["fs"] }
+
+[dev-dependencies]
+compio = { version = "0.19.*", features = ["fs", "macros", "time"] }
+futures-executor = "0.3"

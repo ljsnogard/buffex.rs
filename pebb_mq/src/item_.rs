@@ -4,6 +4,8 @@
 ///
 /// `Pebb<T>` 本身只要求 `T: Clone`；默认的 [`MemoryEncoder`] / [`MemoryDecoder`]
 /// 会把 `T` 的原始内存字节写进/读出 hibernator，因此只在 `T: PebbItem` 时实现。
+/// `PebbItem` 不是 `Pebb<T>` 或 `TrHibernator<T>` 的通用约束，只用于默认内存
+/// codec 的按位安全准入；自定义 encoder/decoder 可以在任意 `T: Clone` 上工作。
 /// 实现者必须保证按位复制不会破坏值语义或内存安全。
 ///
 /// # Safety
